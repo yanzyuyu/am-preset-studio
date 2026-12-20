@@ -1,235 +1,341 @@
 package com.amstudio.app
 
-import android.graphics.Color
-import org.w3c.dom.Element
-import java.io.ByteArrayInputStream
-import javax.xml.parsers.DocumentBuilderFactory
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.StringReader
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 object XmlSceneParser {
-    private val layerTags = setOf("shape", "image", "text", "nullobj", "embedscene", "video", "audio")
+    private val docCounter = AtomicLong(1L)
 
-    private fun parseFloats(raw: String?, fallback: FloatArray): FloatArray {
+    private class RawNode(
+        val name: String,
+        val attrs: Map<String, String>,
+    ) {
+        val children = mutableListOf<RawNode>()
+        val text = StringBuilder()
+
+        fun attr(key: String): String = attrs[key].orEmpty()
+        fun child(tag: String): RawNode? = children.firstOrNull { it.name == tag }
+        fun prop(propName: String): RawNode? = children.firstOrNull { it.name == "property" && it.attr("name") == propName }
+    }
+
+    private fun parseTree(xmlText: String): RawNode {
+        val cleaned = xmlText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val factory = XmlPullParserFactory.newInstance()
+        factory.isNamespaceAware = false
+        val parser = factory.newPullParser()
+        parser.setInput(StringReader(cleaned))
+
+        val stack = ArrayDeque<RawNode>()
+        var root: RawNode? = null
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    val attrs = LinkedHashMap<String, String>(parser.attributeCount)
+                    for (i in 0 until parser.attributeCount) {
+                        val k = parser.getAttributeName(i) ?: continue
+                        attrs[k] = parser.getAttributeValue(i) ?: ""
+                    }
+                    val node = RawNode(parser.name ?: "", attrs)
+                    if (stack.isEmpty()) {
+                        root = node
+                    } else if (stack.size < 64) {
+                        stack.last().children.add(node)
+                    }
+                    stack.addLast(node)
+                }
+                XmlPullParser.TEXT -> {
+                    val txt = parser.text
+                    if (!txt.isNullOrEmpty() && stack.isNotEmpty()) {
+                        stack.last().text.append(txt)
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (stack.isNotEmpty()) stack.removeLast()
+                }
+            }
+            event = parser.next()
+        }
+        return root ?: error("XML kosong")
+    }
+
+    private fun parseFloatArray(raw: String?, fallback: FloatArray): FloatArray {
         if (raw.isNullOrBlank()) return fallback
         val trimmed = raw.trim()
-        if (trimmed == "true") return floatArrayOf(1f)
-        if (trimmed == "false") return floatArrayOf(0f)
-        val nums = trimmed.split(",").mapNotNull { it.trim().toFloatOrNull() }
+        if (trimmed.equals("true", ignoreCase = true)) return floatArrayOf(1f)
+        if (trimmed.equals("false", ignoreCase = true)) return floatArrayOf(0f)
+        if (trimmed.startsWith("#")) {
+            val c = parseArgbColor(trimmed, 0xFF3B7BF6.toInt())
+            return argbToFloatArray(c)
+        }
+        val nums = trimmed.split(",").mapNotNull { it.trim().toFloatOrNull() }.filter { it.isFinite() }
         return if (nums.isNotEmpty()) nums.toFloatArray() else fallback
     }
 
-    private fun parseColor(raw: String?, fallback: Int): Int {
-        if (raw.isNullOrBlank()) return fallback
-        return runCatching {
-            val clean = if (raw.startsWith("#")) raw else "#$raw"
-            Color.parseColor(clean)
-        }.getOrDefault(fallback)
-    }
-
-    private fun childElement(parent: Element, tag: String): Element? {
-        val nodes = parent.childNodes
-        for (i in 0 until nodes.length) {
-            val n = nodes.item(i)
-            if (n is Element && n.tagName == tag) return n
-        }
-        return null
-    }
-
-    private fun childProperty(parent: Element, name: String): Element? {
-        val nodes = parent.childNodes
-        for (i in 0 until nodes.length) {
-            val n = nodes.item(i)
-            if (n is Element && n.tagName == "property" && n.getAttribute("name") == name) return n
-        }
-        return null
-    }
-
-    private fun parseAnim(el: Element?, fallback: FloatArray): AnimProp {
-        if (el == null) return AnimProp(fallback)
+    private fun parseAnim(node: RawNode?, fallback: FloatArray): AnimProp {
+        if (node == null) return AnimProp(fallback)
         val keys = mutableListOf<KeyframeSpec>()
-        val nodes = el.childNodes
-        for (i in 0 until nodes.length) {
-            val c = nodes.item(i)
-            if (c is Element && c.tagName == "kf") {
-                val t = c.getAttribute("t").toFloatOrNull() ?: continue
-                val v = parseFloats(c.getAttribute("v"), fallback)
-                val e = Easing.parse(c.getAttribute("e"))
-                keys.add(KeyframeSpec(t, v, e))
-            }
+        for (c in node.children) {
+            if (c.name != "kf") continue
+            val t = c.attr("t").toFloatOrNull() ?: continue
+            if (!t.isFinite()) continue
+            val v = parseFloatArray(c.attrs["v"], fallback)
+            val e = Easing.parse(c.attrs["e"])
+            keys.add(KeyframeSpec(t, v, e))
         }
         keys.sortBy { it.t }
-        val direct = if (el.hasAttribute("value")) parseFloats(el.getAttribute("value"), fallback) else fallback
+        val direct = if (node.attrs.containsKey("value")) parseFloatArray(node.attrs["value"], fallback) else fallback
         return AnimProp(if (keys.isNotEmpty()) keys.first().values else direct, keys)
     }
 
     private fun normalizeEffectId(rawId: String): String {
         val tail = rawId.substringAfterLast('.').lowercase()
         return when (tail) {
-            "boxblur2" -> "boxblur"
-            "gaussianblur" -> "blur"
             "wavewarp2" -> "wavewarp"
-            "oscillate3", "oscillate2" -> "oscillate"
+            "circularripple2" -> "circularripple"
+            "gaussianblur" -> "blur"
+            "boxblur2" -> "boxblur"
+            "motionblur2", "motionblur3", "motionblur4", "dblur" -> "motionblur"
+            "zoomblur3" -> "zoomblur"
+            "oscillate2", "oscillate3" -> "oscillate"
             "swing2" -> "swing"
-            "swirl4", "swirl2" -> "swirl"
+            "shake2", "autoshake", "randomdisplace" -> "shake"
+            "swirl2", "swirl4" -> "swirl"
             "tile", "tiles2" -> "tiles"
-            "colorhot", "colorhot2" -> "exposure"
-            "lumakey3" -> "lumakey"
+            "lumakey2", "lumakey3" -> "lumakey"
+            "colorhot", "colorhot2" -> "colorhot"
+            "flip", "flip2" -> "mirror"
+            "blink2" -> "blink"
+            "longshadow2", "edgeglow", "glowscan" -> "glow"
+            "colortint" -> "colorize"
+            "colortune" -> "brightcont"
             else -> tail
         }
     }
 
-    private fun shortName(raw: String): String {
-        val base = raw.substringAfterLast('/').substringAfterLast('\\')
-        return if (base.length > 36) base.take(33) + "..." else base
+    private fun shortFilename(raw: String): String {
+        val base = raw.removePrefix("am:").substringAfterLast('/').substringAfterLast('\\')
+        return if (base.length > 34) base.take(31) + "..." else base
     }
 
-    fun parse(xmlText: String): SceneDoc {
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = false
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        }
-        val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlText.toByteArray(Charsets.UTF_8)))
-        val root = doc.documentElement ?: error("XML kosong")
-        if (!root.tagName.equals("scene", ignoreCase = true)) {
-            error("Root XML harus <scene>")
-        }
-
-        val width = (root.getAttribute("width").toIntOrNull() ?: 1080).coerceIn(64, 4096)
-        val height = (root.getAttribute("height").toIntOrNull() ?: 1080).coerceIn(64, 4096)
-        val fps = (root.getAttribute("fps").toIntOrNull() ?: 60).coerceIn(15, 60)
-        val totalTimeMs = (root.getAttribute("totalTime").toLongOrNull() ?: 4000L).coerceAtLeast(500L)
-        val bgColor = parseColor(root.getAttribute("bgcolor"), Color.parseColor("#FF12141A"))
-        val title = root.getAttribute("title").ifBlank { "Untitled Scene" }
-
-        val mediaMap = mutableMapOf<String, MediaEntry>()
-        val children = root.childNodes
-        for (i in 0 until children.length) {
-            val node = children.item(i)
-            if (node is Element && node.tagName.equals("media", ignoreCase = true)) {
-                val uri = node.getAttribute("uri")
-                if (uri.isNotBlank()) {
-                    mediaMap[uri] = MediaEntry(
-                        uri = uri,
-                        filename = node.getAttribute("filename").ifBlank { node.getAttribute("title") },
-                        type = node.getAttribute("type"),
-                        width = node.getAttribute("width").toIntOrNull() ?: 0,
-                        height = node.getAttribute("height").toIntOrNull() ?: 0,
-                    )
-                }
-            }
-        }
-
+    private fun parseSceneLayers(
+        sceneNode: RawNode,
+        sceneWidth: Int,
+        sceneHeight: Int,
+        totalTimeMs: Long,
+        mediaMap: Map<String, MediaEntry>,
+        layerIndexBase: IntArray,
+    ): MutableList<LayerItem> {
         val layers = mutableListOf<LayerItem>()
-        for (i in 0 until children.length) {
-            val el = children.item(i)
-            if (el !is Element) continue
-            val tag = el.tagName.lowercase()
-            if (tag !in layerTags) continue
+        for (el in sceneNode.children) {
+            val tag = el.name
+            val tagLower = tag.lowercase()
+            if (tagLower !in setOf("shape", "text", "embedscene", "nullobj", "image", "video", "audio")) continue
 
-            val fillType = el.getAttribute("fillType").lowercase()
-            val fillImage = el.getAttribute("fillImage")
-            val fillVideo = el.getAttribute("fillVideo")
-            val mediaUri = fillImage.ifBlank { fillVideo.ifBlank { el.getAttribute("src") } }
-            val mediaInfo = mediaMap[mediaUri]
-            val shapeCode = el.getAttribute("s").ifBlank { ".rect" }
+            val id = el.attr("id").ifBlank { "layer-${layerIndexBase[0] + 1}" }
+            layerIndexBase[0] += 1
+            val parentId = el.attr("parent").takeIf { it.isNotBlank() && it != "0" }
+            val startTimeMs = el.attr("startTime").toLongOrNull() ?: 0L
+            val endTimeMs = (el.attr("endTime").toLongOrNull() ?: totalTimeMs).coerceAtLeast(startTimeMs)
+            val visible = el.attr("hidden") != "true"
+            val blend = el.attr("blending").ifBlank { "normal" }.lowercase()
+            val fillType = el.attr("fillType").lowercase()
+            val fillImage = el.attr("fillImage")
+            val fillVideo = el.attr("fillVideo")
+            val mediaUri = fillImage.ifBlank { fillVideo.ifBlank { el.attr("src") } }
+            val mediaEntry = mediaMap[mediaUri]
+            val mediaFilename = when {
+                mediaEntry != null && mediaEntry.filename.isNotBlank() -> mediaEntry.filename
+                mediaUri.startsWith("am:") -> mediaUri.removePrefix("am:")
+                else -> ""
+            }
+            val shapeCode = el.attr("s").ifBlank { ".rect" }
 
-            val kind = when (tag) {
+            val kind = when (tagLower) {
                 "shape" -> when {
                     fillType == "media" || mediaUri.isNotBlank() -> {
-                        if (fillVideo.isNotBlank() || mediaInfo?.type?.startsWith("video/") == true) "video" else "image"
+                        val isVideo = fillVideo.isNotBlank() ||
+                            mediaEntry?.type?.startsWith("video/") == true ||
+                            mediaFilename.endsWith(".mp4", ignoreCase = true)
+                        if (isVideo) "video" else "image"
                     }
-                    shapeCode == ".circle" || shapeCode == ".oval" -> "circle"
+                    shapeCode == ".circle" || shapeCode == ".oval" || shapeCode == ".ellipse" -> "circle"
                     else -> "rect"
                 }
                 "embedscene" -> "group"
                 "nullobj" -> "null"
-                else -> tag
+                else -> tagLower
             }
 
-            val label = el.getAttribute("label").ifBlank {
-                if (!mediaInfo?.filename.isNullOrBlank()) shortName(mediaInfo!!.filename) else "$kind ${layers.size + 1}"
+            val label = el.attr("label").trim().ifBlank {
+                val entryTitle = mediaEntry?.title.orEmpty().trim()
+                when {
+                    entryTitle.isNotBlank() -> shortFilename(entryTitle)
+                    mediaFilename.isNotBlank() -> shortFilename(mediaFilename)
+                    kind == "image" -> "Image ${layerIndexBase[0]}"
+                    kind == "video" -> "Video ${layerIndexBase[0]}"
+                    kind == "group" -> "Group ${layerIndexBase[0]}"
+                    kind == "null" -> "Null ${layerIndexBase[0]}"
+                    kind == "text" -> "Text ${layerIndexBase[0]}"
+                    kind == "audio" -> "Audio"
+                    else -> "Shape ${layerIndexBase[0]}"
+                }
             }
 
-            val transformEl = childElement(el, "transform")
-            val loc = parseAnim(transformEl?.let { childElement(it, "location") }, floatArrayOf(width * 0.5f, height * 0.5f, 0f))
-            val scl = parseAnim(transformEl?.let { childElement(it, "scale") }, floatArrayOf(1f, 1f))
-            val rot = parseAnim(transformEl?.let { childElement(it, "rotation") }, floatArrayOf(0f))
-            val op = parseAnim(transformEl?.let { childElement(it, "opacity") }, floatArrayOf(1f))
-
-            val sizeEl = childElement(el, "size") ?: childProperty(el, "size")
-            val rawSize = sizeEl?.let { parseFloats(it.getAttribute("value"), floatArrayOf()) }
-            val layerW: Float
-            val layerH: Float
-            if (rawSize != null && rawSize.size >= 2 && rawSize[0] > 0f && rawSize[1] > 0f) {
-                val mult = if (sizeEl.tagName == "size") 1f else 2f
-                layerW = abs(rawSize[0]) * mult
-                layerH = abs(rawSize[1]) * mult
-            } else if (kind == "image" || kind == "video") {
-                layerW = (mediaInfo?.width?.takeIf { it > 0 } ?: width).toFloat()
-                layerH = (mediaInfo?.height?.takeIf { it > 0 } ?: height).toFloat()
+            val transform = el.child("transform")
+            val defaultLoc = if (parentId != null) {
+                floatArrayOf(0f, 0f, 0f)
             } else {
-                layerW = 280f
-                layerH = 280f
+                floatArrayOf(sceneWidth * 0.5f, sceneHeight * 0.5f, 0f)
+            }
+            val loc = parseAnim(transform?.child("location"), defaultLoc)
+            val piv = parseAnim(transform?.child("pivot"), floatArrayOf(0f, 0f))
+            val scl = parseAnim(transform?.child("scale"), floatArrayOf(1f, 1f))
+            val rot = parseAnim(transform?.child("rotation"), floatArrayOf(0f))
+            val op = parseAnim(transform?.child("opacity"), floatArrayOf(1f))
+
+            val directSize = el.child("size")
+            val propSize = el.prop("size")
+            val sizeAnim = when {
+                directSize != null -> {
+                    val base = parseFloatArray(directSize.attrs["value"], floatArrayOf(200f, 200f))
+                    AnimProp(floatArrayOf(abs(base.getOrElse(0) { 200f }) * 0.5f, abs(base.getOrElse(1) { 200f }) * 0.5f))
+                }
+                propSize != null -> parseAnim(propSize, floatArrayOf(100f, 100f))
+                else -> AnimProp(floatArrayOf(100f, 100f))
             }
 
-            val fillColorEl = childElement(el, "fillColor")
-            val fillColor = parseColor(fillColorEl?.getAttribute("value"), Color.parseColor("#FF3B7BF6"))
-            val contentEl = childElement(el, "content")
+            val cornerRadiusAnim = parseAnim(el.prop("cornerRadius"), floatArrayOf(25f))
+            val fillColorNode = el.child("fillColor")
+            val defaultFill = if (kind == "text") 0xFFEEF1F6.toInt() else 0xFF3B7BF6.toInt()
+            val fillColorAnim = parseAnim(fillColorNode, argbToFloatArray(defaultFill))
+            val fillColorInt = floatArrayToArgb(fillColorAnim.defaultValues, defaultFill)
+
+            val mediaCrop = el.attrs["mediaCrop"]?.let { raw ->
+                val v = parseFloatArray(raw, floatArrayOf())
+                if (v.size == 4) v else null
+            }
+
+            val contentNode = el.child("content")
+            val textContent = contentNode?.text?.toString()?.trim().orEmpty()
+            val textSizePx = ((el.attr("size").toFloatOrNull() ?: 18f) * 3f).coerceIn(12f, 220f)
+            val textWrapWidth = (el.attr("wrapWidth").toFloatOrNull() ?: 512f).coerceIn(64f, 4096f)
+            val textAlign = el.attr("align").ifBlank { "center" }.lowercase()
 
             val effects = mutableListOf<EffectItem>()
-            val inner = el.childNodes
-            for (j in 0 until inner.length) {
-                val fx = inner.item(j)
-                if (fx !is Element || fx.tagName != "effect") continue
-                val rawId = fx.getAttribute("id")
-                val params = mutableMapOf<String, AnimProp>()
-                val props = fx.childNodes
-                for (k in 0 until props.length) {
-                    val p = props.item(k)
-                    if (p is Element && p.tagName == "property") {
-                        val name = p.getAttribute("name")
-                        if (name.isNotBlank()) params[name] = parseAnim(p, floatArrayOf(0f))
+            for (c in el.children) {
+                if (c.name != "effect") continue
+                val rawId = c.attr("id")
+                val props = mutableMapOf<String, AnimProp>()
+                for (p in c.children) {
+                    if (p.name != "property") continue
+                    val pName = p.attr("name")
+                    if (pName.isNotBlank()) {
+                        props[pName] = parseAnim(p, floatArrayOf(0f))
                     }
                 }
                 effects.add(
                     EffectItem(
                         id = normalizeEffectId(rawId),
                         rawId = rawId,
-                        enabled = fx.getAttribute("locallyApplied") != "false",
-                        params = params,
+                        enabled = c.attr("hidden") != "true",
+                        params = props,
                     ),
                 )
             }
 
+            var groupChildren = mutableListOf<LayerItem>()
+            var groupWidth = sceneWidth
+            var groupHeight = sceneHeight
+            val groupInTimeMs = el.attr("inTime").toLongOrNull() ?: 0L
+            val groupSpeed = (el.attr("speed").toFloatOrNull() ?: 1f).takeIf { it > 0f && it.isFinite() } ?: 1f
+            if (kind == "group") {
+                val inner = el.child("scene")
+                if (inner != null) {
+                    groupWidth = (inner.attr("width").toIntOrNull() ?: sceneWidth).coerceIn(64, 4096)
+                    groupHeight = (inner.attr("height").toIntOrNull() ?: sceneHeight).coerceIn(64, 4096)
+                    val innerDuration = (inner.attr("totalTime").toLongOrNull() ?: totalTimeMs).coerceAtLeast(1L)
+                    groupChildren = parseSceneLayers(inner, groupWidth, groupHeight, innerDuration, mediaMap, layerIndexBase)
+                }
+            }
+
             layers.add(
                 LayerItem(
-                    id = el.getAttribute("id").ifBlank { "layer-${layers.size + 1}" },
+                    id = id,
+                    parentId = parentId,
                     kind = kind,
                     shape = shapeCode,
                     label = label,
-                    visible = el.getAttribute("hidden") != "true",
-                    startTimeMs = el.getAttribute("startTime").toLongOrNull() ?: 0L,
-                    endTimeMs = el.getAttribute("endTime").toLongOrNull() ?: totalTimeMs,
-                    blend = el.getAttribute("blending").ifBlank { "normal" }.lowercase(),
+                    visible = visible,
+                    startTimeMs = startTimeMs,
+                    endTimeMs = endTimeMs,
+                    blend = blend,
+                    fillType = fillType,
                     mediaUri = mediaUri,
-                    mediaFilename = mediaInfo?.filename.orEmpty(),
-                    mediaFillMode = el.getAttribute("mediaFillMode").ifBlank { "fill" }.lowercase(),
-                    width = layerW,
-                    height = layerH,
-                    fillColor = fillColor,
-                    text = contentEl?.textContent?.trim().orEmpty(),
+                    mediaFilename = mediaFilename,
+                    mediaFillMode = el.attr("mediaFillMode").ifBlank { "fill" }.lowercase(),
+                    mediaCrop = mediaCrop,
+                    sizeAnim = sizeAnim,
+                    cornerRadiusAnim = cornerRadiusAnim,
+                    fillColorAnim = fillColorAnim,
+                    fillColorInt = fillColorInt,
+                    text = textContent,
+                    textSizePx = textSizePx,
+                    textWrapWidth = textWrapWidth,
+                    textAlign = textAlign,
                     location = loc,
+                    pivot = piv,
                     scale = scl,
                     rotation = rot,
                     opacity = op,
                     effects = effects,
+                    groupChildren = groupChildren,
+                    groupWidth = groupWidth,
+                    groupHeight = groupHeight,
+                    groupInTimeMs = groupInTimeMs,
+                    groupSpeed = groupSpeed,
                 ),
             )
         }
+        return layers
+    }
+
+    fun parse(xmlText: String): SceneDoc {
+        val root = parseTree(xmlText)
+        if (!root.name.equals("scene", ignoreCase = true)) {
+            error("Root XML harus <scene>")
+        }
+
+        val width = (root.attr("width").toIntOrNull() ?: 1080).coerceIn(64, 4096)
+        val height = (root.attr("height").toIntOrNull() ?: 1920).coerceIn(64, 4096)
+        val fps = (root.attr("fps").toIntOrNull() ?: 60).coerceIn(15, 60)
+        val totalTimeMs = (root.attr("totalTime").toLongOrNull() ?: 4000L).coerceAtLeast(500L)
+        val bgColor = parseArgbColor(root.attr("bgcolor"), 0xFF111318.toInt())
+        val title = root.attr("title").ifBlank { "Untitled Scene" }
+
+        val mediaMap = LinkedHashMap<String, MediaEntry>()
+        for (c in root.children) {
+            if (!c.name.equals("media", ignoreCase = true)) continue
+            val uri = c.attr("uri")
+            if (uri.isBlank()) continue
+            mediaMap[uri] = MediaEntry(
+                uri = uri,
+                filename = c.attr("filename"),
+                title = c.attr("title"),
+                type = c.attr("type"),
+                width = c.attr("width").toIntOrNull() ?: 0,
+                height = c.attr("height").toIntOrNull() ?: 0,
+            )
+        }
+
+        val layers = parseSceneLayers(root, width, height, totalTimeMs, mediaMap, intArrayOf(0))
+        val audioUri = layers.firstOrNull { it.kind == "audio" }?.mediaUri.orEmpty()
 
         return SceneDoc(
+            docId = docCounter.getAndIncrement(),
             title = title,
             width = width,
             height = height,
@@ -238,31 +344,89 @@ object XmlSceneParser {
             bgColor = bgColor,
             layers = layers,
             mediaMap = mediaMap,
+            audioUri = audioUri,
             sourceXml = xmlText,
         )
     }
 
+    private fun escapeXml(value: String): String {
+        return value
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+    }
+
+    fun exportModifiedXml(scene: SceneDoc): String {
+        val sb = StringBuilder()
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        sb.append("<scene title=\"${escapeXml(scene.title)}\" width=\"${scene.width}\" height=\"${scene.height}\" fps=\"${scene.fps}\" totalTime=\"${scene.totalTimeMs}\" bgcolor=\"${formatArgbColor(scene.bgColor)}\">\n")
+        for (layer in scene.layers) {
+            val tag = when (layer.kind) {
+                "text" -> "text"
+                "group" -> "embedScene"
+                "null" -> "nullobj"
+                "audio" -> "audio"
+                else -> "shape"
+            }
+            sb.append("  <$tag id=\"${escapeXml(layer.id)}\" label=\"${escapeXml(layer.label)}\" startTime=\"${layer.startTimeMs}\" endTime=\"${layer.endTimeMs}\" blending=\"${escapeXml(layer.blend)}\"")
+            if (!layer.visible) sb.append(" hidden=\"true\"")
+            if (layer.fillType.isNotBlank()) sb.append(" fillType=\"${escapeXml(layer.fillType)}\"")
+            if (layer.mediaUri.isNotBlank()) {
+                val attrName = if (layer.kind == "video") "fillVideo" else "fillImage"
+                sb.append(" $attrName=\"${escapeXml(layer.mediaUri)}\"")
+            }
+            if (tag == "shape") sb.append(" s=\"${escapeXml(layer.shape)}\"")
+            sb.append(">\n")
+            if (tag == "text") {
+                sb.append("    <content>${escapeXml(layer.text)}</content>\n")
+            }
+            val baseLoc = layer.location.defaultValues
+            val baseScl = layer.scale.defaultValues
+            val baseRot = layer.rotation.defaultValues.firstOrNull() ?: 0f
+            val baseOp = layer.opacity.defaultValues.firstOrNull() ?: 1f
+            sb.append("    <transform>\n")
+            sb.append("      <location value=\"${baseLoc.getOrElse(0) { 0f } + layer.userOffsetX},${baseLoc.getOrElse(1) { 0f } + layer.userOffsetY},0\" />\n")
+            sb.append("      <scale value=\"${baseScl.getOrElse(0) { 1f } * layer.userScale},${baseScl.getOrElse(1) { 1f } * layer.userScale}\" />\n")
+            sb.append("      <rotation value=\"${baseRot + layer.userRotation}\" />\n")
+            sb.append("      <opacity value=\"${(baseOp * layer.userOpacity).coerceIn(0f, 1f)}\" />\n")
+            sb.append("    </transform>\n")
+            sb.append("    <fillColor value=\"${formatArgbColor(layer.fillColorInt)}\" />\n")
+            val sz = layer.sizeAnim.defaultValues
+            sb.append("    <property name=\"size\" type=\"vec2\" value=\"${sz.getOrElse(0) { 100f }},${sz.getOrElse(1) { 100f }}\" />\n")
+            for (fx in layer.effects) {
+                sb.append("    <effect id=\"${escapeXml(fx.rawId.ifBlank { fx.id })}\"")
+                if (!fx.enabled) sb.append(" hidden=\"true\"")
+                sb.append(" />\n")
+            }
+            sb.append("  </$tag>\n")
+        }
+        sb.append("</scene>\n")
+        return sb.toString()
+    }
+
     fun demoXml(): String = """
         <?xml version="1.0" encoding="UTF-8"?>
-        <scene title="AM Studio Demo" width="1080" height="1920" fps="60" totalTime="4000" bgcolor="#FF12141A">
-          <shape id="bg-card" label="Backdrop Card" s=".rect" startTime="0" endTime="4000">
-            <size value="780,1040" />
-            <fillColor value="#FF1E2433" />
+        <scene title="AM Studio Demo" width="1080" height="1920" fps="60" totalTime="4000" bgcolor="#FF111318">
+          <shape id="bg-card" label="Backdrop Plate" s=".rect" startTime="0" endTime="4000" fillType="color">
+            <property name="size" type="vec2" value="410,560" />
+            <fillColor value="#FF1C2230" />
             <transform>
-              <location value="540,960,0" />
+              <location value="540,940,0" />
               <scale value="1,1" />
               <rotation value="0" />
               <opacity value="1" />
             </transform>
           </shape>
-          <shape id="hero-card" label="Motion Card" s=".roundrect" startTime="0" endTime="4000">
-            <size value="560,560" />
+          <shape id="hero-card" label="Wave Card" s=".roundrect" startTime="0" endTime="4000" fillType="color">
+            <property name="size" type="vec2" value="280,280" />
+            <property name="cornerRadius" type="float" value="48" />
             <fillColor value="#FF4C7EF3" />
             <transform>
               <location>
-                <kf t="0" v="540,920,0" />
-                <kf t="0.5" v="540,800,0" e="cubicBezier 0.22 1 0.36 1" />
-                <kf t="1" v="540,920,0" e="cubicBezier 0.45 0 0.55 1" />
+                <kf t="0" v="540,900,0" />
+                <kf t="0.5" v="540,780,0" e="cubicBezier 0.22 1 0.36 1" />
+                <kf t="1" v="540,900,0" e="cubicBezier 0.45 0 0.55 1" />
               </location>
               <scale>
                 <kf t="0" v="0.92,0.92" />
@@ -276,16 +440,56 @@ object XmlSceneParser {
               </rotation>
               <opacity value="1" />
             </transform>
+            <effect id="com.alightcreative.effects.wavewarp2" locallyApplied="false">
+              <property name="phase">
+                <kf t="0" v="0" />
+                <kf t="1" v="2" e="linear" />
+              </property>
+              <property name="spacing" value="12" />
+              <property name="magnitude" value="14" />
+            </effect>
           </shape>
-          <text id="title-txt" label="Headline" startTime="0" endTime="4000">
-            <content>60fps Native Studio</content>
-            <size value="860,160" />
+          <shape id="accent-orb" label="Soft Glow" s=".circle" startTime="0" endTime="4000" fillType="color" blending="screen">
+            <property name="size" type="vec2" value="170,170" />
+            <fillColor value="#FFE28748" />
+            <transform>
+              <location>
+                <kf t="0" v="450,820,0" />
+                <kf t="0.5" v="640,940,0" e="elastic 0.45 0.35 0.8" />
+                <kf t="1" v="450,820,0" e="cubicBezier 0.35 0 0.25 1" />
+              </location>
+              <scale value="1,1" />
+              <rotation value="0" />
+              <opacity value="0.78" />
+            </transform>
+            <effect id="com.alightcreative.effects.gaussianblur" locallyApplied="false">
+              <property name="strength" value="0.22" />
+            </effect>
+          </shape>
+          <shape id="master-cc" label="Master CC" s=".rect" startTime="0" endTime="4000" fillType="color">
+            <property name="size" type="vec2" value="540,960" />
+            <fillColor value="#FFFFFFFF" />
+            <transform>
+              <location value="540,960,0" />
+              <scale value="1,1" />
+              <rotation value="0" />
+              <opacity value="1" />
+            </transform>
+            <effect id="com.alightcreative.effects.lift" locallyApplied="false" />
+            <effect id="com.alightcreative.effects.vignette" locallyApplied="false">
+              <property name="size" value="0.92" />
+              <property name="feather" value="0.65" />
+              <property name="strength" value="0.45" />
+            </effect>
+          </shape>
+          <text id="title-txt" label="Headline" startTime="0" endTime="4000" size="24" wrapWidth="820" align="center">
+            <content>AM Preset Studio</content>
             <fillColor value="#FFEEF1F6" />
             <transform>
               <location>
-                <kf t="0" v="540,1420,0" />
-                <kf t="0.4" v="540,1360,0" e="bounce 0.6 0.45" />
-                <kf t="1" v="540,1360,0" />
+                <kf t="0" v="540,1390,0" />
+                <kf t="0.4" v="540,1340,0" e="bounce 0.6 0.45" />
+                <kf t="1" v="540,1340,0" />
               </location>
               <scale value="1,1" />
               <rotation value="0" />

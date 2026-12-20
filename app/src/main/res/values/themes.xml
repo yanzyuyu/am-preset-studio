@@ -3,6 +3,8 @@
     <style name="Theme.AMPresetStudio" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">@color/accent</item>
         <item name="colorOnPrimary">@color/accent_on</item>
+        <item name="colorSecondaryContainer">@color/accent_soft</item>
+        <item name="colorOnSecondaryContainer">@color/text_primary</item>
         <item name="android:colorBackground">@color/bg_canvas</item>
         <item name="colorSurface">@color/bg_surface</item>
         <item name="colorSurfaceVariant">@color/bg_raised</item>

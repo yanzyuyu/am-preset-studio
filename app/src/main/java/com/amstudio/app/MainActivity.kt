@@ -1,15 +1,20 @@
 package com.amstudio.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.CheckBox
-import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,17 +23,33 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.amstudio.app.databinding.ActivityMainBinding
+import com.amstudio.app.databinding.SheetLayerEditorBinding
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.slider.Slider
+import com.google.android.material.tabs.TabLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
-    private lateinit var adapter: LayerAdapter
+    private lateinit var slotAdapter: MediaSlotAdapter
+    private lateinit var layerAdapter: LayerAdapter
+
     private var scene: SceneDoc? = null
-    private var pendingReplaceLayer: LayerItem? = null
-    private var pendingReplaceAll: Boolean = false
+    private var mediaSlots: List<MediaSlot> = emptyList()
+    private var activeTab = 0
+    private var activeFilter = FilterKind.ALL
+    private var pendingSlot: MediaSlot? = null
+    private var pendingLayer: LayerItem? = null
+    private var pendingReplaceAll = true
+    private var mediaPlayer: MediaPlayer? = null
+    private var muted = false
+
+    private enum class FilterKind { ALL, MEDIA, TEXT, CC }
 
     private val pickXml = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) loadXmlUri(uri)
@@ -38,8 +59,33 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) loadZipUri(uri)
     }
 
-    private val pickPhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    private val pickAudio = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) loadAudioUri(uri)
+    }
+
+    private val pickSinglePhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) applyPickedPhoto(uri)
+    }
+
+    private val pickMultiPhotos = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) applyMultiplePhotos(uris)
+    }
+
+    private val saveXmlDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/xml")) { uri ->
+        val active = scene ?: return@registerForActivityResult
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            runCatching {
+                val outXml = XmlSceneParser.exportModifiedXml(active)
+                withContext(Dispatchers.IO) {
+                    contentResolver.openOutputStream(uri)?.use { it.write(outXml.toByteArray(Charsets.UTF_8)) }
+                }
+            }.onSuccess {
+                toast("XML disimpan")
+            }.onFailure { err ->
+                toast(err.message ?: "Gagal menyimpan XML")
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,97 +93,266 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        adapter = LayerAdapter(
+        slotAdapter = MediaSlotAdapter(
+            onReplace = { slot ->
+                pendingSlot = slot
+                pendingLayer = null
+                pendingReplaceAll = true
+                pickSinglePhoto.launch("image/*")
+            },
+            resolveThumb = { slot ->
+                val active = scene
+                if (active != null) binding.previewView.mediaRepo.findBitmapForSlot(slot, active) else null
+            },
+        )
+
+        layerAdapter = LayerAdapter(
             onClick = { layer -> showLayerEditor(layer) },
             onToggle = { layer, visible ->
                 layer.visible = visible
-                binding.previewView.invalidate()
+                binding.previewView.refreshFrame()
             },
         )
-        binding.rvLayers.layoutManager = LinearLayoutManager(this)
-        binding.rvLayers.adapter = adapter
+
+        binding.rvPanel.layoutManager = LinearLayoutManager(this)
+        binding.rvPanel.adapter = slotAdapter
 
         binding.previewView.onTimeTick = { ms ->
             val total = scene?.totalTimeMs ?: 4000L
-            binding.seekTime.progress = ms.toInt()
+            val capped = ms.toFloat().coerceIn(0f, total.toFloat())
+            binding.seekTime.value = capped
             binding.tvTime.text = String.format("%.1f/%.1fs", ms / 1000f, total / 1000f)
         }
 
         binding.btnPlay.setOnClickListener {
             val next = !binding.previewView.playing
             binding.previewView.setPlayingState(next)
-            binding.btnPlay.text = if (next) "Pause" else "Play"
+            binding.btnPlay.setImageResource(if (next) R.drawable.ic_pause else R.drawable.ic_play)
+            syncAudioPlayback(next)
         }
 
-        binding.seekTime.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                binding.previewView.setPlayingState(false)
-                binding.btnPlay.text = "Play"
-                binding.previewView.timeMs = progress.toLong()
-                binding.previewView.invalidate()
-                val total = scene?.totalTimeMs ?: 4000L
-                binding.tvTime.text = String.format("%.1f/%.1fs", progress / 1000f, total / 1000f)
+        binding.btnMute.setOnClickListener {
+            muted = !muted
+            binding.btnMute.setImageResource(if (muted) R.drawable.ic_volume_off else R.drawable.ic_volume_on)
+            val vol = if (muted) 0f else 1f
+            runCatching { mediaPlayer?.setVolume(vol, vol) }
+        }
+
+        binding.seekTime.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            binding.previewView.setPlayingState(false)
+            binding.btnPlay.setImageResource(R.drawable.ic_play)
+            val targetMs = value.toLong()
+            binding.previewView.seekToMs(targetMs)
+            val total = scene?.totalTimeMs ?: 4000L
+            binding.tvTime.text = String.format("%.1f/%.1fs", targetMs / 1000f, total / 1000f)
+            runCatching {
+                mediaPlayer?.pause()
+                mediaPlayer?.seekTo(targetMs.toInt())
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        }
+
+        binding.tabLayout.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab?) {
+                activeTab = tab?.position ?: 0
+                updatePanelMode()
+            }
+            override fun onTabUnselected(tab: TabLayout.Tab?) {}
+            override fun onTabReselected(tab: TabLayout.Tab?) {}
         })
 
-        binding.btnImport.setOnClickListener { showImportMenu() }
-        binding.btnExport.setOnClickListener { showExportDialog() }
+        binding.chipGroupFilter.setOnCheckedStateChangeListener { _, checkedIds ->
+            activeFilter = when (checkedIds.firstOrNull()) {
+                R.id.chipMedia -> FilterKind.MEDIA
+                R.id.chipText -> FilterKind.TEXT
+                R.id.chipCc -> FilterKind.CC
+                else -> FilterKind.ALL
+            }
+            refreshLayerList()
+        }
 
-        applyScene(XmlSceneParser.parse(XmlSceneParser.demoXml()))
+        binding.btnFillAllPhotos.setOnClickListener {
+            if (mediaSlots.isEmpty()) {
+                toast("Belum ada slot foto di preset ini")
+                return@setOnClickListener
+            }
+            pickMultiPhotos.launch("image/*")
+        }
+
+        binding.btnImport.setOnClickListener { showImportMenu() }
+        binding.btnExport.setOnClickListener { showExportMenu() }
+
+        CrashGuard.consumeLastCrash(this)?.let { trace -> showCrashReport(trace) }
+
+        val handledIntent = handleIncomingIntent(intent)
+        if (!handledIntent) {
+            runCatching { XmlSceneParser.parse(XmlSceneParser.demoXml()) }
+                .onSuccess { applyScene(it) }
+                .onFailure { err -> toast(err.message ?: "Gagal memuat demo") }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                if (shared.isNotBlank() && PresetImporter.extractUrlFromText(shared) != null) {
+                    loadShareLink(shared)
+                    return true
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return false
+                val mime = intent.type.orEmpty().lowercase()
+                val name = uri.lastPathSegment.orEmpty().lowercase()
+                if (mime.contains("zip") || name.endsWith(".zip") || name.endsWith(".amproj")) {
+                    loadZipUri(uri)
+                } else {
+                    loadXmlUri(uri)
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun showCrashReport(trace: String) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Log Crash Sebelumnya")
+            .setMessage(trace.take(1200))
+            .setPositiveButton("Salin") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("crash_log", trace))
+                toast("Log disalin")
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
     }
 
     private fun applyScene(newScene: SceneDoc) {
-        scene?.bitmaps?.values?.forEach { if (!it.isRecycled) it.recycle() }
         scene = newScene
+        mediaSlots = newScene.collectMediaSlots()
         binding.tvTitle.text = newScene.title
         binding.tvMeta.text = "${newScene.width}×${newScene.height} · ${newScene.fps}fps"
-        binding.tvLayerCount.text = "${newScene.layers.size} layer"
-        binding.seekTime.max = newScene.totalTimeMs.toInt()
-        binding.seekTime.progress = 0
+        binding.seekTime.valueFrom = 0f
+        binding.seekTime.valueTo = newScene.totalTimeMs.toFloat().coerceAtLeast(500f)
+        binding.seekTime.value = 0f
         binding.tvTime.text = String.format("0.0/%.1fs", newScene.totalTimeMs / 1000f)
-        adapter.submit(newScene.layers)
+        binding.tvSlotCount.text = "${mediaSlots.size} slot foto · ${binding.previewView.mediaRepo.bitmapCount()} terisi"
+        slotAdapter.submit(mediaSlots)
+        refreshLayerList()
+        updatePanelMode()
+        prepareAudioIfAvailable()
         binding.previewView.scene = newScene
         binding.previewView.setPlayingState(true)
-        binding.btnPlay.text = "Pause"
+        binding.btnPlay.setImageResource(R.drawable.ic_pause)
+    }
+
+    private fun updatePanelMode() {
+        if (activeTab == 0) {
+            binding.slotActionBar.visibility = View.VISIBLE
+            binding.elementFilterBar.visibility = View.GONE
+            binding.rvPanel.adapter = slotAdapter
+        } else {
+            binding.slotActionBar.visibility = View.GONE
+            binding.elementFilterBar.visibility = View.VISIBLE
+            binding.rvPanel.adapter = layerAdapter
+        }
+    }
+
+    private fun refreshLayerList() {
+        val all = scene?.allLayersFlattened().orEmpty()
+        val filtered = when (activeFilter) {
+            FilterKind.ALL -> all
+            FilterKind.MEDIA -> all.filter { it.kind == "image" || it.kind == "video" }
+            FilterKind.TEXT -> all.filter { it.kind == "text" }
+            FilterKind.CC -> all.filter { it.hasLiftEffect() || it.effects.isNotEmpty() }
+        }
+        layerAdapter.submit(filtered)
+    }
+
+    private fun prepareAudioIfAvailable() {
+        runCatching {
+            mediaPlayer?.release()
+            mediaPlayer = null
+        }
+        val file = binding.previewView.mediaRepo.audioFile ?: return
+        if (!file.exists()) return
+        runCatching {
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                isLooping = true
+                val vol = if (muted) 0f else 1f
+                setVolume(vol, vol)
+                prepare()
+                if (binding.previewView.playing) start()
+            }
+        }
+    }
+
+    private fun syncAudioPlayback(play: Boolean) {
+        val mp = mediaPlayer ?: return
+        runCatching {
+            if (play) {
+                mp.seekTo(binding.previewView.timeMs.toInt())
+                mp.start()
+            } else {
+                mp.pause()
+            }
+        }
     }
 
     private fun showImportMenu() {
-        val options = arrayOf("Link Preset Alight Motion", "File ZIP / .amproj", "File XML Lokal", "Demo Bawaan")
+        val options = arrayOf(
+            "Link Preset Alight Motion",
+            "File ZIP / .amproj",
+            "File XML Lokal",
+            "Pilih Lagu / Audio",
+            "Demo Bawaan",
+        )
         MaterialAlertDialogBuilder(this)
-            .setTitle("Import Preset")
+            .setTitle("Import")
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> showLinkDialog()
-                    1 -> pickZip.launch(arrayOf("application/zip", "*/*"))
+                    1 -> pickZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                     2 -> pickXml.launch(arrayOf("application/xml", "text/xml", "*/*"))
-                    3 -> applyScene(XmlSceneParser.parse(XmlSceneParser.demoXml()))
+                    3 -> pickAudio.launch("audio/*")
+                    4 -> {
+                        binding.previewView.mediaRepo.clear()
+                        applyScene(XmlSceneParser.parse(XmlSceneParser.demoXml()))
+                    }
                 }
             }
             .show()
     }
 
     private fun showLinkDialog() {
-        val input = EditText(this).apply {
+        val input = android.widget.EditText(this).apply {
             hint = "https://alightcreative.com/am/share/u/.../p/..."
-            setSingleLine(true)
             setPadding(48, 32, 48, 32)
+            setTextColor(getColor(R.color.text_primary))
         }
         MaterialAlertDialogBuilder(this)
             .setTitle("Import Link Preset")
             .setView(input)
             .setNegativeButton("Batal", null)
             .setPositiveButton("Import") { _, _ ->
-                val url = input.text.toString().trim()
-                if (url.isNotEmpty()) loadShareLink(url)
+                val raw = input.text.toString().trim()
+                if (raw.isNotEmpty()) loadShareLink(raw)
             }
             .show()
     }
 
-    private fun loadShareLink(url: String) {
-        val progressDialog = MaterialAlertDialogBuilder(this)
+    private fun loadShareLink(rawUrl: String) {
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Mengimpor Preset")
             .setMessage("Menyiapkan...")
             .setCancelable(false)
@@ -146,39 +361,40 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val imported = withContext(Dispatchers.IO) {
-                    PresetImporter.importFromShareLink(this@MainActivity, url) { status ->
-                        runOnUiThread { progressDialog.setMessage(status) }
+                    PresetImporter.importFromShareLink(this@MainActivity, rawUrl, binding.previewView.mediaRepo) { msg ->
+                        runOnUiThread { dialog.setMessage(msg) }
                     }
                 }
-                progressDialog.dismiss()
+                dialog.dismiss()
                 applyScene(imported)
-                toast("Berhasil memuat ${imported.layers.size} layer, ${imported.bitmaps.size} foto")
-            } catch (e: Exception) {
-                progressDialog.dismiss()
-                toast(e.message ?: "Gagal memuat preset")
+                toast("Dimuat: ${imported.layers.size} layer, ${binding.previewView.mediaRepo.bitmapCount()} media")
+            } catch (err: Exception) {
+                dialog.dismiss()
+                toast(err.message ?: "Gagal memuat preset")
             }
         }
     }
 
     private fun loadZipUri(uri: Uri) {
-        val progressDialog = MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Membuka ZIP")
             .setMessage("Mengekstrak...")
             .setCancelable(false)
             .show()
+
         lifecycleScope.launch {
             try {
                 val imported = withContext(Dispatchers.IO) {
-                    PresetImporter.importFromZipUri(this@MainActivity, uri) { status ->
-                        runOnUiThread { progressDialog.setMessage(status) }
+                    PresetImporter.importFromZipUri(this@MainActivity, uri, binding.previewView.mediaRepo) { msg ->
+                        runOnUiThread { dialog.setMessage(msg) }
                     }
                 }
-                progressDialog.dismiss()
+                dialog.dismiss()
                 applyScene(imported)
-                toast("ZIP dimuat: ${imported.bitmaps.size} foto")
-            } catch (e: Exception) {
-                progressDialog.dismiss()
-                toast(e.message ?: "Gagal membuka ZIP")
+                toast("ZIP dimuat: ${binding.previewView.mediaRepo.bitmapCount()} media")
+            } catch (err: Exception) {
+                dialog.dismiss()
+                toast(err.message ?: "Gagal membuka ZIP")
             }
         }
     }
@@ -187,170 +403,225 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val xml = withContext(Dispatchers.IO) {
-                    contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                         ?: error("File XML kosong")
                 }
+                binding.previewView.mediaRepo.clear()
                 applyScene(XmlSceneParser.parse(xml))
                 toast("XML dimuat")
-            } catch (e: Exception) {
-                toast(e.message ?: "Gagal membaca XML")
+            } catch (err: Exception) {
+                toast(err.message ?: "Gagal membaca XML")
             }
+        }
+    }
+
+    private fun loadAudioUri(uri: Uri) {
+        lifecycleScope.launch {
+            runCatching {
+                val dest = File(cacheDir, "audio_${System.currentTimeMillis()}.audio")
+                withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { inp ->
+                        dest.outputStream().use { out -> inp.copyTo(out) }
+                    } ?: error("Audio gagal dibaca")
+                }
+                binding.previewView.mediaRepo.audioFile = dest
+                prepareAudioIfAvailable()
+            }.onSuccess {
+                toast("Audio dipasang")
+            }.onFailure { err ->
+                toast(err.message ?: "Gagal memuat audio")
+            }
+        }
+    }
+
+    private fun applyPickedPhoto(uri: Uri) {
+        val active = scene ?: return
+        lifecycleScope.launch {
+            val bmp = withContext(Dispatchers.IO) { PresetImporter.decodeScaledUri(this@MainActivity, uri, 1440) }
+            if (bmp == null) {
+                toast("Gagal membaca foto")
+                return@launch
+            }
+            val key = "override_${System.currentTimeMillis()}.png"
+            binding.previewView.mediaRepo.putBitmap(key, bmp)
+
+            val slot = pendingSlot
+            val target = pendingLayer
+            var replaced = 0
+
+            if (slot != null) {
+                for (layer in active.allLayersFlattened()) {
+                    if (layer.id in slot.layerIds) {
+                        layer.overrideMediaKey = key
+                        replaced += 1
+                    }
+                }
+            } else if (target != null) {
+                if (pendingReplaceAll && (target.mediaUri.isNotBlank() || target.mediaFilename.isNotBlank())) {
+                    val targetKey = target.slotKey()
+                    for (layer in active.allLayersFlattened()) {
+                        if (layer.id == target.id || layer.slotKey() == targetKey) {
+                            layer.kind = "image"
+                            layer.overrideMediaKey = key
+                            replaced += 1
+                        }
+                    }
+                } else {
+                    target.kind = "image"
+                    target.overrideMediaKey = key
+                    replaced = 1
+                }
+            }
+
+            binding.tvSlotCount.text = "${mediaSlots.size} slot foto · ${binding.previewView.mediaRepo.bitmapCount()} terisi"
+            slotAdapter.notifyDataSetChanged()
+            refreshLayerList()
+            binding.previewView.refreshFrame()
+            toast("Foto diganti pada $replaced layer")
+        }
+    }
+
+    private fun applyMultiplePhotos(uris: List<Uri>) {
+        val active = scene ?: return
+        val baseSlots = mediaSlots.filter { !it.isOverlayBlend }.ifEmpty { mediaSlots }
+        if (baseSlots.isEmpty()) return
+        lifecycleScope.launch {
+            var filled = 0
+            withContext(Dispatchers.IO) {
+                baseSlots.forEachIndexed { idx, slot ->
+                    val uri = uris.getOrNull(idx) ?: return@forEachIndexed
+                    val bmp = PresetImporter.decodeScaledUri(this@MainActivity, uri, 1440) ?: return@forEachIndexed
+                    val key = "bulk_${System.currentTimeMillis()}_$idx.png"
+                    binding.previewView.mediaRepo.putBitmap(key, bmp)
+                    for (layer in active.allLayersFlattened()) {
+                        if (layer.id in slot.layerIds) {
+                            layer.overrideMediaKey = key
+                        }
+                    }
+                    filled += 1
+                }
+            }
+            binding.tvSlotCount.text = "${mediaSlots.size} slot foto · ${binding.previewView.mediaRepo.bitmapCount()} terisi"
+            slotAdapter.notifyDataSetChanged()
+            binding.previewView.refreshFrame()
+            toast("$filled slot foto terisi")
         }
     }
 
     private fun showLayerEditor(layer: LayerItem) {
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad / 2, pad, pad / 2)
-        }
+        val sheet = BottomSheetDialog(this)
+        val sb = SheetLayerEditorBinding.inflate(layoutInflater)
+        sheet.setContentView(sb.root)
 
-        val info = TextView(this).apply {
-            text = "${layer.kind.uppercase()} · ${layer.effects.size} efek"
-            setTextColor(getColor(R.color.text_muted))
-            textSize = 12f
-        }
-        container.addView(info)
-
-        val syncCheck = CheckBox(this).apply {
-            text = "Ganti semua layer dengan foto sama"
-            isChecked = layer.mediaUri.isNotBlank() || layer.mediaFilename.isNotBlank()
-        }
-        if (layer.kind == "image" || layer.kind == "video" || layer.kind == "rect") {
-            container.addView(syncCheck)
-        }
-
-        val textEdit = if (layer.kind == "text") {
-            EditText(this).apply {
-                setText(layer.text)
-                hint = "Isi teks"
-            }.also { container.addView(it) }
-        } else null
-
-        val scaleLabel = TextView(this).apply {
-            text = String.format("Scale: %.2fx", layer.userScale)
-            setTextColor(getColor(R.color.text_primary))
-            setPadding(0, 16, 0, 4)
-        }
-        val scaleBar = SeekBar(this).apply {
-            max = 200
-            progress = (layer.userScale * 100f).toInt().coerceIn(10, 200)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                    layer.userScale = (p.coerceAtLeast(10)) / 100f
-                    scaleLabel.text = String.format("Scale: %.2fx", layer.userScale)
-                    binding.previewView.invalidate()
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        container.addView(scaleLabel)
-        container.addView(scaleBar)
-
-        val opLabel = TextView(this).apply {
-            text = "Opacity: ${(layer.userOpacity * 100).toInt()}%"
-            setTextColor(getColor(R.color.text_primary))
-            setPadding(0, 12, 0, 4)
-        }
-        val opBar = SeekBar(this).apply {
-            max = 100
-            progress = (layer.userOpacity * 100f).toInt().coerceIn(0, 100)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                    layer.userOpacity = p / 100f
-                    opLabel.text = "Opacity: $p%"
-                    binding.previewView.invalidate()
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        container.addView(opLabel)
-        container.addView(opBar)
-
-        val rotLabel = TextView(this).apply {
-            text = "Rotation: ${layer.userRotation.toInt()}°"
-            setTextColor(getColor(R.color.text_primary))
-            setPadding(0, 12, 0, 4)
-        }
-        val rotBar = SeekBar(this).apply {
-            max = 360
-            progress = (layer.userRotation + 180f).toInt().coerceIn(0, 360)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                    layer.userRotation = (p - 180).toFloat()
-                    rotLabel.text = "Rotation: ${layer.userRotation.toInt()}°"
-                    binding.previewView.invalidate()
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        container.addView(rotLabel)
-        container.addView(rotBar)
-
-        val builder = MaterialAlertDialogBuilder(this)
-            .setTitle(layer.label)
-            .setView(container)
-            .setPositiveButton("Selesai") { _, _ ->
-                if (textEdit != null) {
-                    layer.text = textEdit.text.toString()
-                    binding.previewView.invalidate()
-                }
-                adapter.notifyDataSetChanged()
-            }
+        sb.tvSheetTitle.text = layer.label
+        sb.tvSheetMeta.text = "${layer.kind.uppercase()} · ${(layer.startTimeMs / 1000f)}s–${(layer.endTimeMs / 1000f)}s · ${layer.blend}"
 
         if (layer.kind == "image" || layer.kind == "video" || layer.kind == "rect") {
-            builder.setNeutralButton("Ganti Foto") { _, _ ->
-                pendingReplaceLayer = layer
-                pendingReplaceAll = syncCheck.isChecked
-                pickPhoto.launch("image/*")
+            sb.mediaActionsBox.visibility = View.VISIBLE
+            sb.cbReplaceMatching.isChecked = layer.mediaUri.isNotBlank() || layer.mediaFilename.isNotBlank()
+            sb.btnSheetReplacePhoto.setOnClickListener {
+                pendingSlot = null
+                pendingLayer = layer
+                pendingReplaceAll = sb.cbReplaceMatching.isChecked
+                sheet.dismiss()
+                pickSinglePhoto.launch("image/*")
+            }
+            sb.btnSheetResetPhoto.setOnClickListener {
+                layer.overrideMediaKey = null
+                slotAdapter.notifyDataSetChanged()
+                binding.previewView.refreshFrame()
+                toast("Foto direset")
             }
         }
-        builder.show()
-    }
 
-    private fun applyPickedPhoto(uri: Uri) {
-        val target = pendingReplaceLayer ?: return
-        val active = scene ?: return
-        val replaceAll = pendingReplaceAll
-        lifecycleScope.launch {
-            val bmp = withContext(Dispatchers.IO) { PresetImporter.decodeScaledUri(this@MainActivity, uri, 1280) }
-            if (bmp == null) {
-                toast("Gagal membaca gambar")
-                return@launch
+        if (layer.kind == "text") {
+            sb.textEditorBox.visibility = View.VISIBLE
+            sb.etLayerText.setText(layer.text)
+            sb.etLayerText.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    layer.text = s?.toString().orEmpty()
+                    binding.previewView.refreshFrame()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+            sb.sliderFontSize.value = layer.textSizePx.coerceIn(16f, 180f)
+            sb.tvFontSizeLabel.text = "Ukuran Teks: ${layer.textSizePx.toInt()}px"
+            sb.sliderFontSize.addOnChangeListener { _, v, _ ->
+                layer.textSizePx = v
+                sb.tvFontSizeLabel.text = "Ukuran Teks: ${v.toInt()}px"
+                binding.previewView.refreshFrame()
             }
-            val key = "override_${System.currentTimeMillis()}"
-            active.bitmaps[key] = bmp
-            var count = 0
-            if (replaceAll && (target.mediaUri.isNotBlank() || target.mediaFilename.isNotBlank())) {
-                for (item in active.layers) {
-                    val sameUri = target.mediaUri.isNotBlank() && item.mediaUri == target.mediaUri
-                    val sameFile = target.mediaFilename.isNotBlank() && item.mediaFilename == target.mediaFilename
-                    if (item.id == target.id || sameUri || sameFile) {
-                        item.kind = "image"
-                        item.overrideBitmapKey = key
-                        count += 1
+        }
+
+        fun bindTransform(slider: Slider, label: TextView, prefix: String, suffix: String, initial: Float, apply: (Float) -> Unit) {
+            slider.value = initial.coerceIn(slider.valueFrom, slider.valueTo)
+            label.text = "$prefix: ${String.format("%.1f", initial)}$suffix"
+            slider.addOnChangeListener { _, v, _ ->
+                apply(v)
+                label.text = "$prefix: ${String.format("%.1f", v)}$suffix"
+                binding.previewView.refreshFrame()
+            }
+        }
+
+        bindTransform(sb.sliderOffsetX, sb.tvOffsetXLabel, "Posisi X", "px", layer.userOffsetX) { layer.userOffsetX = it }
+        bindTransform(sb.sliderOffsetY, sb.tvOffsetYLabel, "Posisi Y", "px", layer.userOffsetY) { layer.userOffsetY = it }
+        bindTransform(sb.sliderScale, sb.tvScaleLabel, "Scale", "x", layer.userScale) { layer.userScale = it }
+        bindTransform(sb.sliderRotation, sb.tvRotationLabel, "Rotation", "°", layer.userRotation) { layer.userRotation = it }
+        bindTransform(sb.sliderOpacity, sb.tvOpacityLabel, "Opacity", "", layer.userOpacity) { layer.userOpacity = it }
+
+        sb.btnSheetResetTransform.setOnClickListener {
+            layer.userOffsetX = 0f
+            layer.userOffsetY = 0f
+            layer.userScale = 1f
+            layer.userRotation = 0f
+            layer.userOpacity = 1f
+            sb.sliderOffsetX.value = 0f
+            sb.sliderOffsetY.value = 0f
+            sb.sliderScale.value = 1f
+            sb.sliderRotation.value = 0f
+            sb.sliderOpacity.value = 1f
+            binding.previewView.refreshFrame()
+        }
+
+        sb.effectsContainer.removeAllViews()
+        if (layer.effects.isEmpty()) {
+            sb.tvEffectsHeader.text = "TIDAK ADA EFEK"
+        } else {
+            sb.tvEffectsHeader.text = "EFEK LAYER (${layer.effects.size})"
+            for (fx in layer.effects) {
+                val sw = MaterialSwitch(this).apply {
+                    text = fx.id.uppercase()
+                    isChecked = fx.enabled
+                    setTextColor(getColor(R.color.text_primary))
+                    setOnCheckedChangeListener { _, checked ->
+                        fx.enabled = checked
+                        refreshLayerList()
+                        binding.previewView.refreshFrame()
                     }
                 }
-            } else {
-                target.kind = "image"
-                target.overrideBitmapKey = key
-                count = 1
+                sb.effectsContainer.addView(sw)
             }
-            adapter.notifyDataSetChanged()
-            binding.previewView.invalidate()
-            toast("Foto diganti pada $count layer")
         }
+
+        sheet.show()
     }
 
-    private fun showExportDialog() {
+    private fun showExportMenu() {
         val active = scene ?: return
-        val presets = arrayOf("1080p · 60fps (MP4)", "720p · 60fps (MP4)", "1080p · 30fps (MP4)")
+        val options = arrayOf(
+            "Video MP4 · 1080p 60fps",
+            "Video MP4 · 720p 60fps",
+            "Video MP4 · 1080p 30fps",
+            "Simpan XML Modifikasi",
+        )
         MaterialAlertDialogBuilder(this)
-            .setTitle("Export Video Native")
-            .setItems(presets) { _, which ->
+            .setTitle("Export Native")
+            .setItems(options) { _, which ->
+                if (which == 3) {
+                    saveXmlDoc.launch("${active.title.replace(Regex("[^A-Za-z0-9_-]"), "_")}.xml")
+                    return@setItems
+                }
                 val isPortrait = active.height >= active.width
                 val (w, h, fps) = when (which) {
                     0 -> if (isPortrait) Triple(1080, 1920, 60) else Triple(1920, 1080, 60)
@@ -364,7 +635,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun startExport(active: SceneDoc, w: Int, h: Int, fps: Int) {
         binding.previewView.setPlayingState(false)
-        binding.btnPlay.text = "Play"
+        binding.btnPlay.setImageResource(R.drawable.ic_play)
+        syncAudioPlayback(false)
+
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -379,8 +652,8 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             try {
-                val outName = withContext(Dispatchers.IO) {
-                    VideoExporter.exportMp4(this@MainActivity, active, w, h, fps) { p ->
+                val result = withContext(Dispatchers.IO) {
+                    VideoExporter.exportMp4(this@MainActivity, active, binding.previewView.mediaRepo, w, h, fps) { p ->
                         val pct = (p * 100f).toInt().coerceIn(0, 100)
                         runOnUiThread {
                             bar.progress = pct
@@ -389,16 +662,91 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 dialog.dismiss()
-                toast("Tersimpan di Movies/AMPresetStudio/$outName")
-            } catch (e: Exception) {
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle("Export Selesai")
+                    .setMessage("Video tersimpan di Movies/AMPresetStudio/${result.displayName}")
+                    .setPositiveButton("Putar") { _, _ ->
+                        runCatching {
+                            val playIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(result.uri, "video/mp4")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(playIntent)
+                        }
+                    }
+                    .setNegativeButton("Tutup", null)
+                    .show()
+            } catch (err: Exception) {
                 dialog.dismiss()
-                toast(e.message ?: "Export gagal")
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle("Export Gagal")
+                    .setMessage(err.message ?: "Error tidak diketahui")
+                    .setPositiveButton("Tutup", null)
+                    .show()
             }
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        binding.previewView.onPause()
+        runCatching { mediaPlayer?.pause() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        binding.previewView.onResume()
+        if (binding.previewView.playing) syncAudioPlayback(true)
+    }
+
+    override fun onDestroy() {
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+        super.onDestroy()
+    }
+
     private fun toast(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private class MediaSlotAdapter(
+        private val onReplace: (MediaSlot) -> Unit,
+        private val resolveThumb: (MediaSlot) -> android.graphics.Bitmap?,
+    ) : RecyclerView.Adapter<MediaSlotAdapter.Holder>() {
+        private val items = mutableListOf<MediaSlot>()
+
+        fun submit(list: List<MediaSlot>) {
+            items.clear()
+            items.addAll(list)
+            notifyDataSetChanged()
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val view = LayoutInflater.from(parent.context).inflate(R.layout.item_media_slot, parent, false)
+            return Holder(view)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val slot = items[position]
+            holder.title.text = slot.label
+            holder.sub.text = "Dipakai ${slot.layerIds.size} klip · ${slot.kind}"
+            val bmp = resolveThumb(slot)
+            if (bmp != null && !bmp.isRecycled) {
+                holder.thumb.setImageBitmap(bmp)
+            } else {
+                holder.thumb.setImageDrawable(null)
+            }
+            holder.btn.setOnClickListener { onReplace(slot) }
+        }
+
+        class Holder(view: View) : RecyclerView.ViewHolder(view) {
+            val thumb: ImageView = view.findViewById(R.id.ivSlotThumb)
+            val title: TextView = view.findViewById(R.id.tvSlotTitle)
+            val sub: TextView = view.findViewById(R.id.tvSlotSub)
+            val btn: com.google.android.material.button.MaterialButton = view.findViewById(R.id.btnReplaceSlot)
+        }
     }
 
     private class LayerAdapter(
@@ -422,20 +770,30 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val item = items[position]
-            holder.colorDot.setBackgroundColor(item.fillColor)
+            holder.tag.text = when {
+                item.hasLiftEffect() -> "CC/FX"
+                item.kind == "image" -> "IMG"
+                item.kind == "video" -> "VID"
+                item.kind == "text" -> "TXT"
+                item.kind == "group" -> "GRP"
+                item.kind == "audio" -> "AUD"
+                item.kind == "null" -> "NULL"
+                else -> "SHP"
+            }
             holder.title.text = item.label
-            holder.sub.text = "${item.kind} · ${item.effects.size} fx"
-            holder.cb.setOnCheckedChangeListener(null)
-            holder.cb.isChecked = item.visible
-            holder.cb.setOnCheckedChangeListener { _, checked -> onToggle(item, checked) }
+            val activeFx = item.effects.count { it.enabled }
+            holder.sub.text = String.format("%.1f–%.1fs · %d fx", item.startTimeMs / 1000f, item.endTimeMs / 1000f, activeFx)
+            holder.sw.setOnCheckedChangeListener(null)
+            holder.sw.isChecked = item.visible
+            holder.sw.setOnCheckedChangeListener { _, checked -> onToggle(item, checked) }
             holder.itemView.setOnClickListener { onClick(item) }
         }
 
         class Holder(view: View) : RecyclerView.ViewHolder(view) {
-            val colorDot: View = view.findViewById(R.id.colorDot)
+            val tag: TextView = view.findViewById(R.id.tvKindTag)
             val title: TextView = view.findViewById(R.id.tvLayerTitle)
             val sub: TextView = view.findViewById(R.id.tvLayerSub)
-            val cb: CheckBox = view.findViewById(R.id.cbVisible)
+            val sw: MaterialSwitch = view.findViewById(R.id.swVisible)
         }
     }
 }

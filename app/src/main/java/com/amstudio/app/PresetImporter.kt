@@ -1,7 +1,9 @@
 package com.amstudio.app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import java.io.File
 import java.io.InputStream
@@ -13,42 +15,96 @@ object PresetImporter {
     private const val STORAGE_HOST = "firebasestorage.googleapis.com"
     private const val STORAGE_ROOT = "/v0/b/alight-creative.appspot.com/o/"
     private const val MAX_BYTES = 128L * 1024L * 1024L
-    private val sharePathRegex = Regex("^/am/(share/u/[A-Za-z0-9_-]{1,128}/p/[A-Za-z0-9_-]{1,128})/?$")
+    private const val MAX_REDIRECT_HOPS = 8
+    private const val MAX_HTML_BYTES = 131_072
+    private val urlTokenRegex = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val sharePathRegex = Regex("""/am/(share/u/[A-Za-z0-9_-]{1,128}/p/[A-Za-z0-9_-]{1,128})""")
 
     private fun isAllowedHost(host: String?): Boolean {
         val h = host?.lowercase() ?: return false
         return h == "alight.link" || h == "alight.page.link" || h == "alightcreative.com" || h == "www.alightcreative.com"
     }
 
-    private fun buildPackageUrl(uri: URI): String? {
-        val path = uri.rawPath ?: return null
-        val match = sharePathRegex.matchEntire(path) ?: return null
-        val encoded = match.groupValues[1].replace("/", "%2F")
+    fun extractSharePath(text: String): String? {
+        return sharePathRegex.find(text)?.groupValues?.get(1)
+    }
+
+    fun extractUrlFromText(text: String): String? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return null
+        val match = urlTokenRegex.find(trimmed)?.value?.trimEnd('.', ',', ')', ']', '!', '?', ';')
+        if (match != null) return match
+        if (trimmed.startsWith("alight.link/") || trimmed.startsWith("alight.page.link/") || trimmed.startsWith("alightcreative.com/")) {
+            return "https://$trimmed"
+        }
+        return null
+    }
+
+    private fun buildPackageUrlFromSharePath(sharePath: String): String {
+        val encoded = sharePath.replace("/", "%2F")
         return "https://$STORAGE_HOST$STORAGE_ROOT$encoded%2Fprojectfiles.zip?alt=media"
     }
 
-    fun resolvePackageUrl(input: String): String {
-        val trimmed = input.trim()
-        val uri = URI(if (trimmed.startsWith("http")) trimmed else "https://$trimmed")
-        require(isAllowedHost(uri.host)) { "Bukan link share Alight Motion" }
-        buildPackageUrl(uri)?.let { return it }
+    fun resolvePackageUrl(rawInput: String): String {
+        val urlText = extractUrlFromText(rawInput) ?: error("Tidak ditemukan URL preset")
+        var current = URI(urlText)
+        if (current.scheme == "http") {
+            current = URI("https:" + current.rawSchemeSpecificPart)
+        }
+        require(isAllowedHost(current.host)) { "Link bukan dari Alight Motion" }
 
-        val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 15_000
-            readTimeout = 15_000
-            requestMethod = "GET"
+        extractSharePath(current.rawPath.orEmpty())?.let {
+            return buildPackageUrlFromSharePath(it)
         }
-        return try {
-            conn.inputStream.use { it.read() }
-            val resolved = conn.url.toURI()
-            buildPackageUrl(resolved) ?: error("Short link tidak mengarah ke preset Alight Motion")
-        } finally {
-            conn.disconnect()
+
+        for (hop in 0 until MAX_REDIRECT_HOPS) {
+            val conn = (current.toURL().openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) AMPresetStudio/2.0")
+            }
+            try {
+                val code = conn.responseCode
+                if (code in setOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location") ?: break
+                    val next = current.resolve(loc)
+                    if (!isAllowedHost(next.host)) break
+                    extractSharePath(next.rawPath.orEmpty())?.let {
+                        return buildPackageUrlFromSharePath(it)
+                    }
+                    current = next
+                    continue
+                }
+                if (code == HttpURLConnection.HTTP_OK) {
+                    val html = conn.inputStream.use { inp ->
+                        val out = ByteArray(MAX_HTML_BYTES)
+                        var offset = 0
+                        while (offset < out.size) {
+                            val r = inp.read(out, offset, out.size - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                        String(out, 0, offset, Charsets.UTF_8)
+                    }
+                    extractSharePath(html)?.let { return buildPackageUrlFromSharePath(it) }
+                    error("Halaman tidak memuat ID preset Alight Motion")
+                }
+                error("Gagal mengakses short link (HTTP $code)")
+            } finally {
+                conn.disconnect()
+            }
         }
+        error("Short link gagal diarahkan ke preset Alight Motion")
     }
 
-    fun importFromShareLink(context: Context, shareUrl: String, onStatus: (String) -> Unit): SceneDoc {
+    fun importFromShareLink(
+        context: Context,
+        shareUrl: String,
+        mediaRepo: MediaRepository,
+        onStatus: (String) -> Unit,
+    ): SceneDoc {
         onStatus("Memeriksa link preset...")
         val pkgUrl = resolvePackageUrl(shareUrl)
         onStatus("Mengunduh paket preset...")
@@ -59,43 +115,64 @@ object PresetImporter {
         }
         try {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                error("Gagal mengunduh preset (${conn.responseCode})")
+                error("Gagal mengunduh preset (HTTP ${conn.responseCode})")
             }
-            val length = conn.contentLengthLong
-            if (length > MAX_BYTES) error("Ukuran preset melebihi batas 128 MB")
+            if (conn.contentLengthLong > MAX_BYTES) {
+                error("Ukuran preset melebihi 128 MB")
+            }
             return conn.inputStream.use { stream ->
-                importFromZipStream(context, stream, onStatus)
+                importFromZipStream(context, stream, mediaRepo, onStatus)
             }
         } finally {
             conn.disconnect()
         }
     }
 
-    fun importFromZipUri(context: Context, uri: Uri, onStatus: (String) -> Unit): SceneDoc {
+    fun importFromZipUri(
+        context: Context,
+        uri: Uri,
+        mediaRepo: MediaRepository,
+        onStatus: (String) -> Unit,
+    ): SceneDoc {
         val stream = context.contentResolver.openInputStream(uri) ?: error("File ZIP tidak dapat dibaca")
-        return stream.use { importFromZipStream(context, it, onStatus) }
+        return stream.use { importFromZipStream(context, it, mediaRepo, onStatus) }
     }
 
-    private fun importFromZipStream(context: Context, stream: InputStream, onStatus: (String) -> Unit): SceneDoc {
-        val sessionDir = File(context.cacheDir, "preset_${System.currentTimeMillis()}").apply { mkdirs() }
+    private fun prepareCacheDir(context: Context): File {
+        val root = File(context.cacheDir, "preset_active")
+        if (root.exists()) {
+            runCatching { root.deleteRecursively() }
+        }
+        root.mkdirs()
+        return root
+    }
+
+    private fun importFromZipStream(
+        context: Context,
+        stream: InputStream,
+        mediaRepo: MediaRepository,
+        onStatus: (String) -> Unit,
+    ): SceneDoc {
+        val sessionDir = prepareCacheDir(context)
         var xmlText: String? = null
-        val savedMedia = mutableMapOf<String, File>()
+        val savedFiles = mutableMapOf<String, File>()
 
         ZipInputStream(stream).use { zis ->
             var entry = zis.nextEntry
-            var total = 0L
+            var totalBytes = 0L
+            val buf = ByteArray(16384)
             while (entry != null) {
                 if (!entry.isDirectory) {
                     val base = File(entry.name).name
                     if (base.isNotBlank() && !base.startsWith(".")) {
-                        val outFile = File(sessionDir, base.replace(Regex("[^A-Za-z0-9._@-]"), "_"))
+                        val safeName = base.replace(Regex("[^A-Za-z0-9._@-]"), "_")
+                        val outFile = File(sessionDir, safeName)
                         if (outFile.canonicalPath.startsWith(sessionDir.canonicalPath + File.separator)) {
                             outFile.outputStream().use { out ->
-                                val buf = ByteArray(16384)
                                 var read = zis.read(buf)
                                 while (read > 0) {
-                                    total += read
-                                    if (total > MAX_BYTES) error("Isi ZIP melebihi batas")
+                                    totalBytes += read
+                                    if (totalBytes > MAX_BYTES) error("Isi paket melebihi 128 MB")
                                     out.write(buf, 0, read)
                                     read = zis.read(buf)
                                 }
@@ -103,7 +180,7 @@ object PresetImporter {
                             if (base.lowercase().endsWith(".xml") && xmlText == null) {
                                 xmlText = outFile.readText(Charsets.UTF_8)
                             } else {
-                                savedMedia[base.lowercase()] = outFile
+                                savedFiles[base] = outFile
                             }
                         }
                     }
@@ -113,37 +190,76 @@ object PresetImporter {
             }
         }
 
-        val xml = xmlText ?: error("Tidak ada file XML dalam paket preset")
-        onStatus("Memuat XML dan gambar...")
+        val xml = xmlText ?: error("Tidak ada file XML di dalam paket preset")
+        onStatus("Membaca XML dan bahan media...")
         val scene = XmlSceneParser.parse(xml)
-        for ((name, file) in savedMedia) {
-            if (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") || name.endsWith(".webp")) {
-                val bmp = decodeScaled(file, 1280)
-                if (bmp != null) scene.bitmaps[name] = bmp
+        mediaRepo.clear()
+
+        val audioKey = mediaRepo.normalizeKey(scene.audioUri)
+        for ((name, file) in savedFiles) {
+            val lower = name.lowercase()
+            when {
+                lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") -> {
+                    decodeScaled(file, 1440)?.let { mediaRepo.putBitmap(name, it) }
+                }
+                lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".mkv") -> {
+                    mediaRepo.putVideoFile(name, file)
+                    extractVideoFrame(file)?.let { mediaRepo.putBitmap(name, it) }
+                    if (audioKey.isNotBlank() && mediaRepo.normalizeKey(name) == audioKey) {
+                        mediaRepo.audioFile = file
+                    }
+                }
+                lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".aac") -> {
+                    if (mediaRepo.audioFile == null || mediaRepo.normalizeKey(name) == audioKey) {
+                        mediaRepo.audioFile = file
+                    }
+                }
             }
         }
         return scene
     }
 
-    fun decodeScaled(file: File, maxDim: Int): android.graphics.Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
-            sample *= 2
+    fun extractVideoFrame(file: File): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
-    fun decodeScaledUri(context: Context, uri: Uri, maxDim: Int): android.graphics.Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    fun decodeScaled(file: File, maxDim: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
+    }
+
+    fun decodeScaledUri(context: Context, uri: Uri, maxDim: Int): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        }.getOrNull()
     }
 }
