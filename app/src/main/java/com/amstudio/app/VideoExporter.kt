@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.amstudio.engine.AmEngineController
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
@@ -18,10 +19,13 @@ import kotlin.math.max
 data class ExportResult(val displayName: String, val uri: Uri)
 
 object VideoExporter {
+    private const val BASE_PTS_US = 1_000_000L
+
     fun exportMp4(
         context: Context,
         scene: SceneDoc,
         mediaRepo: MediaRepository,
+        engineController: AmEngineController,
         reqWidth: Int,
         reqHeight: Int,
         fps: Int,
@@ -35,11 +39,14 @@ object VideoExporter {
             if (w * h >= 1000 * 1000) 9_000_000 else 5_500_000
         }
         val tempFile = File(context.cacheDir, "export_${System.currentTimeMillis()}.mp4")
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+        val primaryFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
 
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -49,10 +56,6 @@ object VideoExporter {
         var audioTrack = -1
         var audioExtractor: MediaExtractor? = null
         val bufferInfo = MediaCodec.BufferInfo()
-        val totalFrames = ((scene.totalTimeMs / 1000.0) * fps).toInt().coerceAtLeast(1)
-
-        var eglCore: EglCore? = null
-        var glRenderer: GlSceneRenderer? = null
         var inputSurface: android.view.Surface? = null
 
         try {
@@ -75,7 +78,7 @@ object VideoExporter {
             }
 
             try {
-                codec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.configure(primaryFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (_: Exception) {
                 val fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -87,9 +90,6 @@ object VideoExporter {
             }
 
             inputSurface = codec.createInputSurface()
-            eglCore = EglCore(inputSurface)
-            eglCore.makeCurrent()
-            glRenderer = GlSceneRenderer(mediaRepo).apply { init() }
             codec.start()
 
             fun startMuxerIfReady() {
@@ -123,7 +123,15 @@ object VideoExporter {
                                 if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                                     data.position(bufferInfo.offset)
                                     data.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(videoTrack, data, bufferInfo)
+                                    val shifted = MediaCodec.BufferInfo().apply {
+                                        set(
+                                            bufferInfo.offset,
+                                            bufferInfo.size,
+                                            (bufferInfo.presentationTimeUs - BASE_PTS_US).coerceAtLeast(0L),
+                                            bufferInfo.flags,
+                                        )
+                                    }
+                                    muxer.writeSampleData(videoTrack, data, shifted)
                                 }
                             }
                             codec.releaseOutputBuffer(outIndex, false)
@@ -133,18 +141,13 @@ object VideoExporter {
                 }
             }
 
-            for (frame in 0 until totalFrames) {
-                val timeMs = (frame * 1000L) / fps
-                val ptsNs = (frame * 1_000_000_000L) / fps
-                glRenderer.render(scene, timeMs, w, h)
-                eglCore.setPresentationTimeNs(ptsNs)
-                eglCore.swapBuffers()
-                drain(false)
-                if (frame % 3 == 0 || frame == totalFrames - 1) {
-                    onProgress((frame + 1).toFloat() / totalFrames.toFloat())
-                }
-            }
-            drain(true)
+            engineController.renderExportSession(
+                scene = scene,
+                encoderSurface = inputSurface,
+                fps = fps,
+                onProgress = onProgress,
+                onAfterFrame = ::drain,
+            )
 
             val ex = audioExtractor
             if (ex != null && audioTrack >= 0 && muxerStarted) {
@@ -167,8 +170,6 @@ object VideoExporter {
                 }
             }
         } finally {
-            runCatching { glRenderer?.release() }
-            runCatching { eglCore?.release() }
             runCatching { inputSurface?.release() }
             runCatching { audioExtractor?.release() }
             runCatching { codec.stop() }
@@ -178,20 +179,25 @@ object VideoExporter {
         }
 
         val displayName = "${scene.title.replace(Regex("[^A-Za-z0-9_-]"), "_")}_${fps}fps_${System.currentTimeMillis()}.mp4"
-        val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/AMPresetStudio")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/AMPresetStudio")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
             }
         }
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Gagal menyimpan video ke Galeri")
-        resolver.openOutputStream(uri)?.use { out ->
+        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Gagal membuat file di MediaStore")
+        context.contentResolver.openOutputStream(uri)?.use { out ->
             tempFile.inputStream().use { inp -> inp.copyTo(out) }
         }
-        tempFile.delete()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+        }
+        runCatching { tempFile.delete() }
         return ExportResult(displayName, uri)
     }
 }

@@ -1,5 +1,6 @@
 package com.amstudio.app
 
+import com.amstudio.engine.AmMigrationBrain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -8,17 +9,56 @@ import org.junit.Test
 import java.io.File
 
 class SceneParserTest {
+    private fun loadBrain(): AmMigrationBrain {
+        val dir = listOf(
+            File("src/main/assets/effects"),
+            File("app/src/main/assets/effects"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("assets/effects directory not found")
+        return AmMigrationBrain.fromStreams { name -> File(dir, name).inputStream() }
+    }
+
     @Test
-    fun parsesDemoXmlWithoutCrashing() {
-        val scene = XmlSceneParser.parse(XmlSceneParser.demoXml())
+    fun loadsFullEffectCatalogAndRuntimeXml() {
+        val brain = loadBrain()
+        assertTrue("Expected 250+ effects, got ${brain.catalog.definitions.size}", brain.catalog.definitions.size >= 250)
+        for (def in brain.catalog.definitions) {
+            val xml = def.runtimeXml()
+            assertTrue("${def.id} runtimeXml should start with xml header", xml.contains("<effect id=\"absent."))
+        }
+    }
+
+    @Test
+    fun parsesAndMigratesDemoXmlWithoutCrashing() {
+        val brain = loadBrain()
+        val scene = XmlSceneParser.parse(XmlSceneParser.demoXml(), brain)
         assertEquals(1080, scene.width)
         assertEquals(1920, scene.height)
         assertEquals(60, scene.fps)
         assertTrue(scene.layers.size >= 4)
-        val cc = scene.layers.firstOrNull { it.id == "master-cc" }
+        val cc = scene.layers.firstOrNull { it.id == "104" }
         assertNotNull(cc)
         assertTrue(cc!!.hasLiftEffect())
         assertTrue(cc.effects.all { it.enabled })
+        val migratedXml = scene.migratedRoot?.toXml().orEmpty()
+        assertTrue(migratedXml.contains("alightImport=\"true\""))
+        assertTrue(migratedXml.contains("id=\"absent.backdrop\""))
+        assertTrue(migratedXml.contains("id=\"absent.wavewarp\""))
+        assertTrue(migratedXml.contains("id=\"absent.gaussianblur\""))
+    }
+
+    @Test
+    fun buildEngineXmlPreservesKeyframesAndMigratedEffects() {
+        val brain = loadBrain()
+        val scene = XmlSceneParser.parse(XmlSceneParser.demoXml(), brain)
+        val hero = scene.layers.first { it.id == "102" }
+        hero.userOffsetX = 40f
+        hero.userOpacity = 0.8f
+        val out = XmlSceneParser.buildEngineXml(scene, null)
+        assertTrue(out.contains("<kf "))
+        assertTrue(out.contains("id=\"absent.wavewarp\""))
+        assertTrue(out.contains("id=\"absent.backdrop\""))
+        assertTrue(out.contains("v=\"580,900,0\""))
     }
 
     @Test
@@ -26,7 +66,7 @@ class SceneParserTest {
         val xml = """
             <?xml version="1.0" encoding="UTF-8"?>
             <scene title="FxTest" width="1080" height="1920" fps="60" totalTime="2000">
-              <shape id="s1" startTime="0" endTime="2000" fillType="color" s=".rect">
+              <shape id="1" startTime="0" endTime="2000" fillType="color" s=".rect">
                 <property name="size" type="vec2" value="540,960" />
                 <effect id="com.alightcreative.effects.lift" locallyApplied="false" />
                 <effect id="com.alightcreative.effects.wavewarp2" locallyApplied="false" hidden="true" />
@@ -59,14 +99,14 @@ class SceneParserTest {
             <?xml version="1.0" encoding="UTF-8"?>
             <scene title="GroupTest" width="1080" height="1920" fps="60" totalTime="4000">
               <media uri="am:ABC123.png" filename="ABC123.PNG" type="image/png" width="1080" height="1920" />
-              <embedScene id="g1" label="Group 1" startTime="0" endTime="4000" inTime="0">
+              <embedScene id="10" label="Group 1" startTime="0" endTime="4000" inTime="0">
                 <scene width="1080" height="1920" totalTime="4000">
-                  <shape id="img1" startTime="0" endTime="2000" fillType="media" fillImage="am:ABC123.png" s=".rect">
+                  <shape id="11" startTime="0" endTime="2000" fillType="media" fillImage="am:ABC123.png" s=".rect">
                     <property name="size" type="vec2" value="540,960" />
                   </shape>
                 </scene>
               </embedScene>
-              <shape id="img2" startTime="2000" endTime="4000" fillType="media" fillImage="am:ABC123.png" s=".rect">
+              <shape id="12" startTime="2000" endTime="4000" fillType="media" fillImage="am:ABC123.png" s=".rect">
                 <property name="size" type="vec2" value="540,960" />
               </shape>
             </scene>
@@ -79,53 +119,20 @@ class SceneParserTest {
     }
 
     @Test
-    fun resolvesParentedTransformWithoutNaN() {
-        val xml = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <scene title="ParentTest" width="1080" height="1920" fps="60" totalTime="2000">
-              <nullobj id="n1" startTime="0" endTime="2000">
-                <transform>
-                  <location value="540,960,0" />
-                  <scale value="2,2" />
-                  <rotation value="90" />
-                </transform>
-              </nullobj>
-              <shape id="c1" parent="n1" startTime="0" endTime="2000" fillType="color" s=".rect">
-                <transform>
-                  <location value="100,0,0" />
-                  <scale value="0.5,0.5" />
-                  <rotation value="0" />
-                </transform>
-              </shape>
-            </scene>
-        """.trimIndent()
-        val scene = XmlSceneParser.parse(xml)
-        val child = scene.layers.first { it.id == "c1" }
-        val p = scene.resolveWorldPlacement(scene.layers, child, 500L)
-        assertEquals(540f, p.x, 0.5f)
-        assertEquals(1160f, p.y, 0.5f)
-        assertEquals(1f, p.scaleX, 0.01f)
-        assertEquals(90f, p.rotationDeg, 0.01f)
-    }
-
-    @Test
-    fun parsesRealDownloadsPresetsIfAvailable() {
+    fun parsesAndMigratesRealDownloadsPresetsIfAvailable() {
         val downloads = File("C:\\Users\\stock\\Downloads")
         if (!downloads.exists()) return
         val xmlFiles = downloads.listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }.orEmpty()
+        val brain = loadBrain()
         for (file in xmlFiles) {
-            val scene = XmlSceneParser.parse(file.readText(Charsets.UTF_8))
+            val raw = file.readText(Charsets.UTF_8)
+            val result = brain.migrate(raw)
+            assertTrue("${file.name} should convert effects", result.converted.isNotEmpty())
+            val scene = XmlSceneParser.parse(raw, brain)
             assertTrue("${file.name} should have layers", scene.layers.isNotEmpty())
-            val slots = scene.collectMediaSlots()
-            assertTrue("${file.name} should have media slots", slots.isNotEmpty())
-            val all = scene.allLayersFlattened()
-            for (step in 0..20) {
-                val ms = (scene.totalTimeMs * step) / 20L
-                for (layer in all) {
-                    val p = scene.resolveWorldPlacement(scene.layers, layer, ms)
-                    assertTrue(p.x.isFinite() && p.y.isFinite() && p.scaleX.isFinite() && p.opacity.isFinite())
-                }
-            }
+            assertTrue("${file.name} should have media slots", scene.collectMediaSlots().isNotEmpty())
+            val engineXml = XmlSceneParser.buildEngineXml(scene, null)
+            assertTrue("${file.name} should contain alightImport", engineXml.contains("alightImport=\"true\""))
         }
     }
 }

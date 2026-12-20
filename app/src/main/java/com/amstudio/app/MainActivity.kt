@@ -24,6 +24,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.amstudio.app.databinding.ActivityMainBinding
 import com.amstudio.app.databinding.SheetLayerEditorBinding
+import com.amstudio.engine.AmMigrationBrain
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -110,7 +111,7 @@ class MainActivity : AppCompatActivity() {
             onClick = { layer -> showLayerEditor(layer) },
             onToggle = { layer, visible ->
                 layer.visible = visible
-                binding.previewView.refreshFrame()
+                binding.previewView.refreshSceneEdits()
             },
         )
 
@@ -186,7 +187,7 @@ class MainActivity : AppCompatActivity() {
 
         val handledIntent = handleIncomingIntent(intent)
         if (!handledIntent) {
-            runCatching { XmlSceneParser.parse(XmlSceneParser.demoXml()) }
+            runCatching { XmlSceneParser.parse(XmlSceneParser.demoXml(), AmMigrationBrain.get(this)) }
                 .onSuccess { applyScene(it) }
                 .onFailure { err -> toast(err.message ?: "Gagal memuat demo") }
         }
@@ -250,7 +251,7 @@ class MainActivity : AppCompatActivity() {
         refreshLayerList()
         updatePanelMode()
         prepareAudioIfAvailable()
-        binding.previewView.scene = newScene
+        binding.previewView.setScene(newScene)
         binding.previewView.setPlayingState(true)
         binding.btnPlay.setImageResource(R.drawable.ic_pause)
     }
@@ -301,7 +302,7 @@ class MainActivity : AppCompatActivity() {
         val mp = mediaPlayer ?: return
         runCatching {
             if (play) {
-                mp.seekTo(binding.previewView.timeMs.toInt())
+                mp.seekTo(binding.seekTime.value.toInt())
                 mp.start()
             } else {
                 mp.pause()
@@ -316,6 +317,7 @@ class MainActivity : AppCompatActivity() {
             "File XML Lokal",
             "Pilih Lagu / Audio",
             "Demo Bawaan",
+            "Tentang & Lisensi",
         )
         MaterialAlertDialogBuilder(this)
             .setTitle("Import")
@@ -327,10 +329,24 @@ class MainActivity : AppCompatActivity() {
                     3 -> pickAudio.launch("audio/*")
                     4 -> {
                         binding.previewView.mediaRepo.clear()
-                        applyScene(XmlSceneParser.parse(XmlSceneParser.demoXml()))
+                        applyScene(XmlSceneParser.parse(XmlSceneParser.demoXml(), AmMigrationBrain.get(this)))
                     }
+                    5 -> showLicenseDialog()
                 }
             }
+            .show()
+    }
+
+    private fun showLicenseDialog() {
+        val notice = runCatching {
+            assets.open("NOTICE.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrElse {
+            "AM Preset Studio includes rendering engine and effect migration components based on AbsentMotion (https://github.com/Comett1225/AbsentMotion), licensed under the Apache License, Version 2.0."
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Tentang & Lisensi")
+            .setMessage(notice)
+            .setPositiveButton("Tutup", null)
             .show()
     }
 
@@ -407,7 +423,7 @@ class MainActivity : AppCompatActivity() {
                         ?: error("File XML kosong")
                 }
                 binding.previewView.mediaRepo.clear()
-                applyScene(XmlSceneParser.parse(xml))
+                applyScene(XmlSceneParser.parse(xml, AmMigrationBrain.get(this@MainActivity)))
                 toast("XML dimuat")
             } catch (err: Exception) {
                 toast(err.message ?: "Gagal membaca XML")
@@ -437,7 +453,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyPickedPhoto(uri: Uri) {
         val active = scene ?: return
         lifecycleScope.launch {
-            val bmp = withContext(Dispatchers.IO) { PresetImporter.decodeScaledUri(this@MainActivity, uri, 1440) }
+            val bmp = withContext(Dispatchers.IO) { MediaRepository.decodeUprightBitmap(this@MainActivity, uri, 2048) }
             if (bmp == null) {
                 toast("Gagal membaca foto")
                 return@launch
@@ -476,7 +492,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvSlotCount.text = "${mediaSlots.size} slot foto · ${binding.previewView.mediaRepo.bitmapCount()} terisi"
             slotAdapter.notifyDataSetChanged()
             refreshLayerList()
-            binding.previewView.refreshFrame()
+            binding.previewView.refreshSceneEdits()
             toast("Foto diganti pada $replaced layer")
         }
     }
@@ -490,7 +506,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.IO) {
                 baseSlots.forEachIndexed { idx, slot ->
                     val uri = uris.getOrNull(idx) ?: return@forEachIndexed
-                    val bmp = PresetImporter.decodeScaledUri(this@MainActivity, uri, 1440) ?: return@forEachIndexed
+                    val bmp = MediaRepository.decodeUprightBitmap(this@MainActivity, uri, 2048) ?: return@forEachIndexed
                     val key = "bulk_${System.currentTimeMillis()}_$idx.png"
                     binding.previewView.mediaRepo.putBitmap(key, bmp)
                     for (layer in active.allLayersFlattened()) {
@@ -503,7 +519,7 @@ class MainActivity : AppCompatActivity() {
             }
             binding.tvSlotCount.text = "${mediaSlots.size} slot foto · ${binding.previewView.mediaRepo.bitmapCount()} terisi"
             slotAdapter.notifyDataSetChanged()
-            binding.previewView.refreshFrame()
+            binding.previewView.refreshSceneEdits()
             toast("$filled slot foto terisi")
         }
     }
@@ -529,7 +545,7 @@ class MainActivity : AppCompatActivity() {
             sb.btnSheetResetPhoto.setOnClickListener {
                 layer.overrideMediaKey = null
                 slotAdapter.notifyDataSetChanged()
-                binding.previewView.refreshFrame()
+                binding.previewView.refreshSceneEdits()
                 toast("Foto direset")
             }
         }
@@ -541,7 +557,8 @@ class MainActivity : AppCompatActivity() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     layer.text = s?.toString().orEmpty()
-                    binding.previewView.refreshFrame()
+                    layer.textEdited = true
+                    binding.previewView.refreshSceneEdits()
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
@@ -549,8 +566,9 @@ class MainActivity : AppCompatActivity() {
             sb.tvFontSizeLabel.text = "Ukuran Teks: ${layer.textSizePx.toInt()}px"
             sb.sliderFontSize.addOnChangeListener { _, v, _ ->
                 layer.textSizePx = v
+                layer.textSizeEdited = true
                 sb.tvFontSizeLabel.text = "Ukuran Teks: ${v.toInt()}px"
-                binding.previewView.refreshFrame()
+                binding.previewView.refreshSceneEdits()
             }
         }
 
@@ -560,7 +578,7 @@ class MainActivity : AppCompatActivity() {
             slider.addOnChangeListener { _, v, _ ->
                 apply(v)
                 label.text = "$prefix: ${String.format("%.1f", v)}$suffix"
-                binding.previewView.refreshFrame()
+                binding.previewView.refreshSceneEdits()
             }
         }
 
@@ -581,7 +599,7 @@ class MainActivity : AppCompatActivity() {
             sb.sliderScale.value = 1f
             sb.sliderRotation.value = 0f
             sb.sliderOpacity.value = 1f
-            binding.previewView.refreshFrame()
+            binding.previewView.refreshSceneEdits()
         }
 
         sb.effectsContainer.removeAllViews()
@@ -591,13 +609,13 @@ class MainActivity : AppCompatActivity() {
             sb.tvEffectsHeader.text = "EFEK LAYER (${layer.effects.size})"
             for (fx in layer.effects) {
                 val sw = MaterialSwitch(this).apply {
-                    text = fx.id.uppercase()
+                    text = fx.label
                     isChecked = fx.enabled
                     setTextColor(getColor(R.color.text_primary))
                     setOnCheckedChangeListener { _, checked ->
                         fx.enabled = checked
                         refreshLayerList()
-                        binding.previewView.refreshFrame()
+                        binding.previewView.refreshSceneEdits()
                     }
                 }
                 sb.effectsContainer.addView(sw)
@@ -653,7 +671,15 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    VideoExporter.exportMp4(this@MainActivity, active, binding.previewView.mediaRepo, w, h, fps) { p ->
+                    VideoExporter.exportMp4(
+                        context = this@MainActivity,
+                        scene = active,
+                        mediaRepo = binding.previewView.mediaRepo,
+                        engineController = binding.previewView.engineController,
+                        reqWidth = w,
+                        reqHeight = h,
+                        fps = fps,
+                    ) { p ->
                         val pct = (p * 100f).toInt().coerceIn(0, 100)
                         runOnUiThread {
                             bar.progress = pct
@@ -689,19 +715,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        binding.previewView.onPause()
+        binding.previewView.setPlayingState(false)
         runCatching { mediaPlayer?.pause() }
     }
 
     override fun onResume() {
         super.onResume()
-        binding.previewView.onResume()
         if (binding.previewView.playing) syncAudioPlayback(true)
     }
 
     override fun onDestroy() {
         runCatching { mediaPlayer?.release() }
         mediaPlayer = null
+        binding.previewView.release()
         super.onDestroy()
     }
 

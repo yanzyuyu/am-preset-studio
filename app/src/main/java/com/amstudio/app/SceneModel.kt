@@ -1,5 +1,6 @@
 package com.amstudio.app
 
+import com.amstudio.engine.AmXmlNode
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -73,9 +74,11 @@ data class EffectItem(
     val rawId: String,
     var enabled: Boolean,
     val params: MutableMap<String, AnimProp>,
+    val label: String = id,
+    val userParamOverrides: MutableMap<String, Float> = mutableMapOf(),
 ) {
     fun param(name: String, t: Float, fallback: Float = 0f): Float {
-        return params[name]?.scalar(t, fallback) ?: fallback
+        return userParamOverrides[name] ?: params[name]?.scalar(t, fallback) ?: fallback
     }
 }
 
@@ -150,8 +153,13 @@ data class LayerItem(
     val groupSpeed: Float = 1f,
     var overrideMediaKey: String? = null,
     var overrideLabel: String? = null,
+    var textEdited: Boolean = false,
+    var textSizeEdited: Boolean = false,
+    var colorEdited: Boolean = false,
 ) {
-    fun hasLiftEffect(): Boolean = effects.any { it.enabled && it.id == "lift" }
+    fun hasLiftEffect(): Boolean = effects.any {
+        it.enabled && (it.id == "lift" || it.id == "backdrop" || it.rawId == "absent.backdrop" || it.rawId == "com.alightcreative.effects.lift")
+    }
 
     fun isOverlayBlend(): Boolean = blend == "screen" || blend == "add" || blend == "linear-dodge" || blend == "lighten"
 
@@ -178,6 +186,7 @@ data class SceneDoc(
     val mediaMap: Map<String, MediaEntry>,
     val audioUri: String = "",
     val sourceXml: String = "",
+    val migratedRoot: AmXmlNode? = null,
 ) {
     fun allLayersFlattened(): List<LayerItem> {
         val out = mutableListOf<LayerItem>()

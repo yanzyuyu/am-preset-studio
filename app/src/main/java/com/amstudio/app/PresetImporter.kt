@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.amstudio.engine.AmMigrationBrain
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -63,7 +64,7 @@ object PresetImporter {
                 connectTimeout = 15_000
                 readTimeout = 15_000
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) AMPresetStudio/2.0")
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) AMPresetStudio/3.0")
             }
             try {
                 val code = conn.responseCode
@@ -192,7 +193,7 @@ object PresetImporter {
 
         val xml = xmlText ?: error("Tidak ada file XML di dalam paket preset")
         onStatus("Membaca XML dan bahan media...")
-        val scene = XmlSceneParser.parse(xml)
+        val scene = XmlSceneParser.parse(xml, AmMigrationBrain.get(context))
         mediaRepo.clear()
 
         val audioKey = mediaRepo.normalizeKey(scene.audioUri)
@@ -200,7 +201,10 @@ object PresetImporter {
             val lower = name.lowercase()
             when {
                 lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") -> {
-                    decodeScaled(file, 1440)?.let { mediaRepo.putBitmap(name, it) }
+                    MediaRepository.decodeUprightFile(file, 2048)?.let { mediaRepo.putBitmap(name, it) }
+                }
+                lower.endsWith(".ttf") || lower.endsWith(".otf") -> {
+                    mediaRepo.putFontFile(name, file)
                 }
                 lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".mkv") -> {
                     mediaRepo.putVideoFile(name, file)
