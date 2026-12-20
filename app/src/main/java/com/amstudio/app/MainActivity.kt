@@ -49,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingReplaceAll = true
     private var mediaPlayer: MediaPlayer? = null
     private var muted = false
+    private var lastTickMs = 0L
+    private var resumePlay = false
 
     private enum class FilterKind { ALL, MEDIA, TEXT, CC }
 
@@ -119,6 +121,10 @@ class MainActivity : AppCompatActivity() {
         binding.rvPanel.adapter = slotAdapter
 
         binding.previewView.onTimeTick = { ms ->
+            if (ms + 500L < lastTickMs && binding.previewView.playing) {
+                runCatching { mediaPlayer?.seekTo(ms.toInt()) }
+            }
+            lastTickMs = ms
             val total = scene?.totalTimeMs ?: 4000L
             val capped = ms.toFloat().coerceIn(0f, total.toFloat())
             binding.seekTime.value = capped
@@ -715,13 +721,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        resumePlay = binding.previewView.playing
         binding.previewView.setPlayingState(false)
         runCatching { mediaPlayer?.pause() }
     }
 
     override fun onResume() {
         super.onResume()
-        if (binding.previewView.playing) syncAudioPlayback(true)
+        if (resumePlay) {
+            binding.previewView.setPlayingState(true)
+            binding.btnPlay.setImageResource(R.drawable.ic_pause)
+            syncAudioPlayback(true)
+        }
     }
 
     override fun onDestroy() {

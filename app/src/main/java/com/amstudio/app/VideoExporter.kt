@@ -63,7 +63,7 @@ object VideoExporter {
             if (audioFile != null && audioFile.exists()) {
                 runCatching {
                     val ex = MediaExtractor()
-                    ex.setDataSource(audioFile.absolutePath)
+                    ex.setDataSource(AudioTranscoder.ensureAac(context, audioFile, scene.totalTimeMs * 1000L).absolutePath)
                     for (i in 0 until ex.trackCount) {
                         val fmt = ex.getTrackFormat(i)
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
